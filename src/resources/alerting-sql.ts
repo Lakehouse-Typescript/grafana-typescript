@@ -612,42 +612,66 @@ function parseJsonTableColumnOptions(definition: string, pathToken: SqlToken): {
   return { pathExpression, options };
 }
 
+function parseJsonTableNestedDefinition(definition: string): { pathExpression: string; columns: string } {
+  const tokens = sqlTokens(definition).filter((token) => token.depth === 0);
+  let pathIndex = 1;
+  if (tokens[pathIndex]?.value === "path") pathIndex += 1;
+  const columnsTokenIndex = tokens.findIndex((token, index) => index > pathIndex && token.value === "columns");
+  if (columnsTokenIndex < 0) throw new TypeError("JSON_TABLE NESTED PATH requires a COLUMNS clause");
+  const pathExpression = definition.slice(tokens[pathIndex - 1]!.end, tokens[columnsTokenIndex]!.start).trim();
+  if (!pathExpression) throw new TypeError("JSON_TABLE NESTED PATH requires a JSON path expression");
+  const columnsToken = tokens[columnsTokenIndex]!;
+  const openIndex = skipSqlTrivia(definition, columnsToken.end);
+  if (definition[openIndex] !== "(") throw new TypeError("JSON_TABLE NESTED PATH COLUMNS requires parentheses");
+  const closeIndex = findSqlClosingParenthesis(definition, openIndex);
+  if (closeIndex < 0 || definition.slice(closeIndex + 1).trim()) throw new TypeError("JSON_TABLE NESTED PATH COLUMNS are malformed");
+  return { pathExpression, columns: definition.slice(openIndex + 1, closeIndex) };
+}
+
 function parseJsonTableColumns(
   definitions: string,
   tableAlias: string,
   allocateNestedAlias: () => string,
   referenceAlias = tableAlias,
+  requiredBranch?: number,
 ): { bindings: JsonTableColumnBinding[]; joins: string[]; sourceAliases: string[] } {
   const columns: JsonTableColumnBinding[] = [];
   const joins: string[] = [];
   const sourceAliases = [tableAlias];
   const names = new Set<string>();
   const definitionsList = splitSqlExpressions(definitions);
-  const nestedDefinitionCount = definitionsList.filter((definition) => sqlTokens(definition)[0]?.value === "nested").length;
-  if (nestedDefinitionCount > 1) throw new TypeError("JSON_TABLE does not support sibling NESTED PATH clauses");
+  const nestedDefinitions = definitionsList.map((definition) => {
+    const firstToken = sqlTokens(definition)[0];
+    return firstToken?.value === "nested" ? parseJsonTableNestedDefinition(definition) : undefined;
+  });
+  const nestedIndexes = nestedDefinitions.flatMap((definition, index) => definition ? [index] : []);
+  const siblingAlias = nestedIndexes.length > 1 ? allocateNestedAlias() : undefined;
+  if (siblingAlias) {
+    const branchArgument = requiredBranch === undefined ? "NULL" : String(requiredBranch);
+    const paths = nestedIndexes.map((index) => nestedDefinitions[index]!.pathExpression);
+    joins.push(`LEFT JOIN json_each(_grafana_json_table_siblings(${quoteSqlIdentifier(tableAlias)}.value, ${quoteSqlIdentifier(tableAlias)}.type, ${branchArgument}, ${paths.join(", ")})) AS ${quoteSqlIdentifier(siblingAlias)} ON TRUE`);
+    sourceAliases.push(siblingAlias);
+  }
 
-  for (const definition of definitionsList) {
+  let siblingIndex = 0;
+  for (let definitionIndex = 0; definitionIndex < definitionsList.length; definitionIndex += 1) {
+    const definition = definitionsList[definitionIndex]!;
     const tokens = sqlTokens(definition).filter((token) => token.depth === 0);
     const first = tokens[0];
     if (!first) throw new TypeError("JSON_TABLE COLUMNS cannot contain an empty definition");
-    if (first.value === "nested") {
-      let pathIndex = 1;
-      if (tokens[pathIndex]?.value === "path") pathIndex += 1;
-      const columnsTokenIndex = tokens.findIndex((token, index) => index > pathIndex && token.value === "columns");
-      if (columnsTokenIndex < 0) throw new TypeError("JSON_TABLE NESTED PATH requires a COLUMNS clause");
-      const pathExpression = definition.slice(tokens[pathIndex - 1]!.end, tokens[columnsTokenIndex]!.start).trim();
-      if (!pathExpression) throw new TypeError("JSON_TABLE NESTED PATH requires a JSON path expression");
-      const columnsToken = tokens[columnsTokenIndex]!;
-      const openIndex = skipSqlTrivia(definition, columnsToken.end);
-      if (definition[openIndex] !== "(") throw new TypeError("JSON_TABLE NESTED PATH COLUMNS requires parentheses");
-      const closeIndex = findSqlClosingParenthesis(definition, openIndex);
-      if (closeIndex < 0 || definition.slice(closeIndex + 1).trim()) throw new TypeError("JSON_TABLE NESTED PATH COLUMNS are malformed");
-      const nestedAlias = allocateNestedAlias();
-      joins.push(`LEFT JOIN json_each(_grafana_json_table_rows(${quoteSqlIdentifier(tableAlias)}.value, ${pathExpression})) AS ${quoteSqlIdentifier(nestedAlias)} ON TRUE`);
-      const nested = parseJsonTableColumns(definition.slice(openIndex + 1, closeIndex), nestedAlias, allocateNestedAlias, referenceAlias);
+    const nestedDefinition = nestedDefinitions[definitionIndex];
+    if (nestedDefinition) {
+      const branch = siblingAlias ? siblingIndex : undefined;
+      const nestedAlias = siblingAlias ?? allocateNestedAlias();
+      if (!siblingAlias) {
+        const branchArgument = requiredBranch === undefined ? "NULL" : String(requiredBranch);
+        joins.push(`LEFT JOIN json_each(_grafana_json_table_rows(${quoteSqlIdentifier(tableAlias)}.value, ${nestedDefinition.pathExpression}, ${quoteSqlIdentifier(tableAlias)}.type, ${branchArgument})) AS ${quoteSqlIdentifier(nestedAlias)} ON TRUE`);
+      }
+      const nested = parseJsonTableColumns(nestedDefinition.columns, nestedAlias, allocateNestedAlias, referenceAlias, branch);
       joins.push(...nested.joins);
       sourceAliases.push(...nested.sourceAliases);
       columns.push(...nested.bindings);
+      siblingIndex += 1;
       continue;
     }
 
@@ -656,8 +680,12 @@ function parseJsonTableColumns(
     const nameKey = name.toLowerCase();
     if (names.has(nameKey)) throw new TypeError(`JSON_TABLE has duplicate column ${name}`);
     names.add(nameKey);
+    const branchArgument = requiredBranch === undefined ? "NULL" : String(requiredBranch);
     if (tokens[1]?.value === "for" && tokens[2]?.value === "ordinality" && tokens.length === 3) {
-      columns.push({ name, tableAlias, referenceAlias, expression: `${quoteSqlIdentifier(tableAlias)}.key + 1` });
+      const expression = requiredBranch === undefined
+        ? `${quoteSqlIdentifier(tableAlias)}.key + 1`
+        : `_grafana_json_table_ordinal(${quoteSqlIdentifier(tableAlias)}.value, ${quoteSqlIdentifier(tableAlias)}.type, ${branchArgument})`;
+      columns.push({ name, tableAlias, referenceAlias, expression });
       continue;
     }
 
@@ -671,11 +699,14 @@ function parseJsonTableColumns(
     if (!typeText) throw new TypeError(`JSON_TABLE column ${name} requires a SQL type`);
     const mysqlType = normalizeJsonTableColumnType(typeText);
     const { pathExpression, options } = parseJsonTableColumnOptions(definition, pathToken);
+    if (existsIndex >= 0 && (options.onEmpty !== "NULL" || options.onError !== "NULL")) {
+      throw new TypeError(`JSON_TABLE EXISTS PATH column ${name} does not support ON EMPTY or ON ERROR`);
+    }
     const sourceValue = `${quoteSqlIdentifier(tableAlias)}.value, ${quoteSqlIdentifier(tableAlias)}.type`;
     const optionArguments = `${sqlStringLiteral(options.onEmpty)}, ${options.emptyDefault}, ${sqlStringLiteral(options.onError)}, ${options.errorDefault}`;
     const expression = existsIndex >= 0
-      ? `_grafana_json_table_exists(${sourceValue}, ${pathExpression}, ${sqlStringLiteral(options.onError)}, ${options.errorDefault})`
-      : `_grafana_json_table_value(${sourceValue}, ${pathExpression}, ${sqlStringLiteral(mysqlType)}, ${optionArguments})`;
+      ? `_grafana_json_table_exists(${sourceValue}, ${pathExpression}, ${sqlStringLiteral(options.onError)}, ${options.errorDefault}, ${branchArgument})`
+      : `_grafana_json_table_value(${sourceValue}, ${pathExpression}, ${sqlStringLiteral(mysqlType)}, ${optionArguments}, ${branchArgument})`;
     columns.push({ name, tableAlias, referenceAlias, expression });
   }
   return { bindings: columns, joins, sourceAliases };
@@ -1968,14 +1999,33 @@ const sqlWorkerSource = `
       throw new Error("CONVERT received an unsupported type " + String(typeValue));
     };
     database.function("_grafana_convert_type", { deterministic: true }, mysqlConvertType);
+    const jsonTableWrapperKey = "__grafana_json_table_internal_row__";
+    const jsonTableWrappedRow = (value, typeValue) => {
+      if (value == null || String(typeValue).toLowerCase() !== "object") return null;
+      const parsed = parseJsonDocument(value);
+      return jsonIsObject(parsed) && parsed[jsonTableWrapperKey] === true ? parsed : null;
+    };
     const jsonTableSourceValue = (value, typeValue) => {
-      if (value == null || String(typeValue).toLowerCase() === "null") return null;
+      if (value == null) return null;
       const type = String(typeValue).toLowerCase();
       if (type === "object" || type === "array") return parseJsonDocument(value);
+      if (type === "null") return null;
       if (type === "true") return true;
       if (type === "false") return false;
       if (type === "integer" || type === "real") return Number(value);
       return String(value);
+    };
+    const jsonTableSourceForBranch = (value, typeValue, expectedBranch) => {
+      if (expectedBranch == null) {
+        if (typeValue == null) return { matched: true, document: null, empty: true };
+        return { matched: true, document: jsonTableSourceValue(value, typeValue) };
+      }
+      const wrapper = jsonTableWrappedRow(value, typeValue);
+      if (!wrapper) return { matched: false, document: null };
+      const branch = Number(expectedBranch);
+      if (wrapper.branch === -1) return { matched: true, document: null, empty: true };
+      if (wrapper.branch !== branch) return { matched: false, document: null };
+      return { matched: true, document: wrapper.value, ordinal: wrapper.ordinal };
     };
     const convertJsonTableValue = (value, mysqlTypeValue) => {
       const mysqlType = String(mysqlTypeValue).toUpperCase();
@@ -2003,19 +2053,56 @@ const sqlWorkerSource = `
       if (String(action).toUpperCase() === "DEFAULT") return jsonTableDefault(defaultValue, mysqlType);
       return null;
     };
-    database.function("_grafana_json_table_rows", { deterministic: true }, (documentValue, pathValue) => {
-      if (documentValue == null || pathValue == null) return "[]";
-      const document = parseJsonDocument(documentValue);
+    database.function("_grafana_json_table_rows", { varargs: true, deterministic: true }, (...values) => {
+      const [sourceValue, pathValue, sourceType, expectedBranch] = values;
+      if (pathValue == null || (sourceValue == null && !(values.length > 2 && sourceType === "null"))) return "[]";
+      let document;
+      if (expectedBranch != null) {
+        const source = jsonTableSourceForBranch(sourceValue, sourceType, expectedBranch);
+        if (!source.matched || source.empty) return "[]";
+        document = source.document;
+      } else if (values.length > 2) {
+        if (sourceType == null) return "[]";
+        document = jsonTableSourceValue(sourceValue, sourceType);
+      } else {
+        document = parseJsonDocument(sourceValue);
+      }
       const nodes = selectJsonPath(document, pathValue);
       return stringifyJson(nodes.map((node) => node.value));
     });
-    database.function("_grafana_json_table_value", { deterministic: true }, (sourceValue, sourceType, pathValue, mysqlTypeValue, onEmpty, emptyDefault, onError, errorDefault) => {
+    database.function("_grafana_json_table_siblings", { varargs: true, deterministic: true }, (...values) => {
+      const [sourceValue, sourceType, expectedBranch, ...pathValues] = values;
+      if (sourceValue == null && sourceType !== "null") return "[]";
+      let document;
+      if (expectedBranch != null) {
+        const source = jsonTableSourceForBranch(sourceValue, sourceType, expectedBranch);
+        if (!source.matched || source.empty) return "[]";
+        document = source.document;
+      } else {
+        if (sourceType == null) return "[]";
+        document = jsonTableSourceValue(sourceValue, sourceType);
+      }
+      const rows = [];
+      pathValues.forEach((pathValue, branch) => {
+        const matches = selectJsonPath(document, pathValue);
+        matches.forEach((node, index) => rows.push({ [jsonTableWrapperKey]: true, branch, ordinal: index + 1, value: node.value }));
+      });
+      if (rows.length === 0) rows.push({ [jsonTableWrapperKey]: true, branch: -1, ordinal: null, value: null });
+      return stringifyJson(rows);
+    });
+    database.function("_grafana_json_table_ordinal", { deterministic: true }, (sourceValue, sourceType, expectedBranch) => {
+      const source = jsonTableSourceForBranch(sourceValue, sourceType, expectedBranch);
+      return source.matched && source.ordinal != null ? sqliteInteger(source.ordinal) : null;
+    });
+    database.function("_grafana_json_table_value", { deterministic: true }, (sourceValue, sourceType, pathValue, mysqlTypeValue, onEmpty, emptyDefault, onError, errorDefault, expectedBranch) => {
       const mysqlType = String(mysqlTypeValue).toUpperCase();
       let nodes;
       try {
-        const document = jsonTableSourceValue(sourceValue, sourceType);
-        if (document === null && sourceType === "null") nodes = [{ value: null }];
-        else nodes = selectJsonPath(document, pathValue);
+        const source = jsonTableSourceForBranch(sourceValue, sourceType, expectedBranch);
+        if (!source.matched) return null;
+        if (source.empty) nodes = [];
+        else if (source.document === null && sourceType === "null" && expectedBranch == null) nodes = [{ value: null }];
+        else nodes = selectJsonPath(source.document, pathValue);
       } catch {
         return handleJsonTableAction(onError, errorDefault, mysqlType, "column encountered an error");
       }
@@ -2030,10 +2117,11 @@ const sqlWorkerSource = `
         return handleJsonTableAction(onError, errorDefault, mysqlType, "column could not convert the JSON value");
       }
     });
-    database.function("_grafana_json_table_exists", { deterministic: true }, (sourceValue, sourceType, pathValue, onError, errorDefault) => {
+    database.function("_grafana_json_table_exists", { deterministic: true }, (sourceValue, sourceType, pathValue, onError, errorDefault, expectedBranch) => {
       try {
-        const document = jsonTableSourceValue(sourceValue, sourceType);
-        const nodes = document === null && sourceType === "null" ? [{ value: null }] : selectJsonPath(document, pathValue);
+        const source = jsonTableSourceForBranch(sourceValue, sourceType, expectedBranch);
+        if (!source.matched || source.empty) return null;
+        const nodes = source.document === null && sourceType === "null" && expectedBranch == null ? [{ value: null }] : selectJsonPath(source.document, pathValue);
         return sqliteInteger(nodes.length > 0 ? 1 : 0);
       } catch {
         return handleJsonTableAction(onError, errorDefault, "SIGNED", "EXISTS PATH encountered an error");
