@@ -1,0 +1,56 @@
+{
+  "name": "grafana-typescript",
+  "version": "0.1.0",
+  "description": "A TypeScript implementation of the Grafana platform",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "bin": {
+    "grafana-typescript": "dist/main.js"
+  },
+  "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "docs/",
+    "LICENSE"
+  ],
+  "scripts": {
+    "lint": "npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/main.ts",
+    "prepack": "npm run build",
+    "start": "node dist/main.js",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@fastify/cookie": ">=11.1.6",
+    "@fastify/websocket": ">=11.3.8",
+    "@types/ws": ">=8.18.2",
+    "@types/better-sqlite3": ">=9.6.0",
+    "bcryptjs": ">=3.0.3",
+    "better-sqlite3": ">=13.2.0",
+    "fastify": ">=5.12.10",
+    "yaml": ">=2.8.1"
+  },
+  "devDependencies": {
+    "@babel/parser": ">=7.29.21",
+    "@types/node": ">=24.0.0",
+    "centrifuge": ">=5.0.0",
+    "tsx": ">=4.23.16",
+    "typescript": ">=5.9.0"
+  }
+}

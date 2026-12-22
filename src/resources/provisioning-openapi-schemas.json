@@ -1,0 +1,1631 @@
+{
+  "roots": [
+    "Repository",
+    "Connection",
+    "Job"
+  ],
+  "schemas": {
+    "BitbucketConnectionConfig": {
+      "type": "object",
+      "required": [
+        "workspace"
+      ],
+      "properties": {
+        "workspace": {
+          "type": "string"
+        }
+      }
+    },
+    "BitbucketRepositoryConfig": {
+      "type": "object",
+      "required": [
+        "branch"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "tokenUser": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "BranchOptions": {
+      "type": "object",
+      "properties": {
+        "enforceTemplate": {
+          "type": "boolean"
+        },
+        "nameTemplate": {
+          "type": "string"
+        }
+      }
+    },
+    "CommitOptions": {
+      "type": "object",
+      "properties": {
+        "authorEmail": {
+          "type": "string"
+        },
+        "authorName": {
+          "type": "string"
+        },
+        "enforceTemplate": {
+          "type": "boolean"
+        },
+        "signerEmail": {
+          "type": "string"
+        },
+        "signerIsAuthor": {
+          "type": "boolean"
+        },
+        "signerName": {
+          "type": "string"
+        },
+        "signingMethod": {
+          "type": "string",
+          "enum": [
+            "gpg",
+            "smime",
+            "ssh"
+          ]
+        },
+        "singleResourceMessageTemplate": {
+          "type": "string"
+        },
+        "smimeCertificate": {
+          "type": "string"
+        }
+      }
+    },
+    "Condition": {
+      "type": "object",
+      "required": [
+        "type",
+        "status",
+        "lastTransitionTime",
+        "reason",
+        "message"
+      ],
+      "properties": {
+        "lastTransitionTime": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/Time"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "observedGeneration": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      }
+    },
+    "Connection": {
+      "type": "object",
+      "properties": {
+        "apiVersion": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "metadata": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/ObjectMeta"
+            }
+          ]
+        },
+        "secure": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/ConnectionSecure"
+            }
+          ]
+        },
+        "spec": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/ConnectionSpec"
+            }
+          ]
+        },
+        "status": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/ConnectionStatus"
+            }
+          ]
+        }
+      }
+    },
+    "ConnectionInfo": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "ConnectionOAuthConfig": {
+      "type": "object",
+      "required": [
+        "clientID"
+      ],
+      "properties": {
+        "clientID": {
+          "type": "string"
+        }
+      }
+    },
+    "ConnectionSecure": {
+      "type": "object",
+      "properties": {
+        "clientSecret": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/com.github.grafana.grafana-app-sdk.resource.InlineSecureValue"
+            }
+          ]
+        },
+        "privateKey": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/com.github.grafana.grafana-app-sdk.resource.InlineSecureValue"
+            }
+          ]
+        },
+        "token": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/com.github.grafana.grafana-app-sdk.resource.InlineSecureValue"
+            }
+          ]
+        }
+      }
+    },
+    "ConnectionSpec": {
+      "type": "object",
+      "required": [
+        "title",
+        "type"
+      ],
+      "properties": {
+        "bitbucket": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/BitbucketConnectionConfig"
+            }
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "gitOAuth": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/GitOAuthConnectionConfig"
+            }
+          ]
+        },
+        "github": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/GitHubConnectionConfig"
+            }
+          ]
+        },
+        "githubEnterprise": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/GitHubEnterpriseConnectionConfig"
+            }
+          ]
+        },
+        "githubEnterpriseOAuth": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/GitHubEnterpriseOAuthConnectionConfig"
+            }
+          ]
+        },
+        "oauth": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/ConnectionOAuthConfig"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "bitbucketOAuth",
+            "gitOAuth",
+            "github",
+            "githubEnterprise",
+            "githubEnterpriseOAuth",
+            "githubOAuth",
+            "gitlabOAuth"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "webhook": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/ConnectionWebhookConfig"
+            }
+          ]
+        }
+      }
+    },
+    "ConnectionStatus": {
+      "type": "object",
+      "required": [
+        "observedGeneration",
+        "health"
+      ],
+      "properties": {
+        "conditions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/Condition"
+          }
+        },
+        "fieldErrors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/ErrorDetails"
+          }
+        },
+        "health": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/HealthStatus"
+            }
+          ]
+        },
+        "observedGeneration": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "token": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/TokenStatus"
+            }
+          ]
+        }
+      }
+    },
+    "ConnectionWebhookConfig": {
+      "type": "object",
+      "properties": {
+        "disabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DeleteJobOptions": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ref": {
+          "type": "string"
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/ProvisioningResourceRef"
+          }
+        }
+      }
+    },
+    "DeletionStatus": {
+      "type": "object",
+      "properties": {
+        "cause": {
+          "type": "string",
+          "enum": [
+            "system",
+            "user"
+          ]
+        },
+        "finalizer": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "Blocked"
+          ]
+        }
+      }
+    },
+    "Duration": {
+      "type": "string"
+    },
+    "ErrorDetails": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "badValue": {},
+        "detail": {
+          "type": "string"
+        },
+        "field": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      }
+    },
+    "ExportJobOptions": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "generateNewFolderIDs": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/ProvisioningResourceRef"
+          }
+        }
+      }
+    },
+    "FieldsV1": {
+      "type": "object"
+    },
+    "FixFolderMetadataJobOptions": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string"
+        }
+      }
+    },
+    "GitHubConnectionConfig": {
+      "type": "object",
+      "required": [
+        "appID",
+        "installationID"
+      ],
+      "properties": {
+        "appID": {
+          "type": "string"
+        },
+        "installationID": {
+          "type": "string"
+        }
+      }
+    },
+    "GitHubEnterpriseConnectionConfig": {
+      "type": "object",
+      "required": [
+        "appID",
+        "installationID",
+        "serverUrl"
+      ],
+      "properties": {
+        "appID": {
+          "type": "string"
+        },
+        "installationID": {
+          "type": "string"
+        },
+        "serverUrl": {
+          "type": "string"
+        }
+      }
+    },
+    "GitHubEnterpriseOAuthConnectionConfig": {
+      "type": "object",
+      "required": [
+        "serverUrl"
+      ],
+      "properties": {
+        "serverUrl": {
+          "type": "string"
+        }
+      }
+    },
+    "GitHubEnterpriseRepositoryConfig": {
+      "type": "object",
+      "required": [
+        "branch"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "serverUrl": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "GitHubRepositoryConfig": {
+      "type": "object",
+      "required": [
+        "branch"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "generateDashboardPreviews": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "GitLabRepositoryConfig": {
+      "type": "object",
+      "required": [
+        "branch"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "repoID": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "GitOAuthConnectionConfig": {
+      "type": "object",
+      "required": [
+        "authURL",
+        "tokenURL"
+      ],
+      "properties": {
+        "authURL": {
+          "type": "string"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tokenURL": {
+          "type": "string"
+        }
+      }
+    },
+    "GitRepositoryConfig": {
+      "type": "object",
+      "required": [
+        "branch"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "tokenUser": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "HealthStatus": {
+      "type": "object",
+      "required": [
+        "healthy"
+      ],
+      "properties": {
+        "checked": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "error": {
+          "type": "string",
+          "enum": [
+            "health",
+            "hook"
+          ]
+        },
+        "healthy": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Job": {
+      "type": "object",
+      "properties": {
+        "apiVersion": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "metadata": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/ObjectMeta"
+            }
+          ]
+        },
+        "spec": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/JobSpec"
+            }
+          ]
+        },
+        "status": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/JobStatus"
+            }
+          ]
+        }
+      }
+    },
+    "JobResourceSummary": {
+      "type": "object",
+      "properties": {
+        "create": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "delete": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "error": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "group": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "noop": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "total": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "totalChanges": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "update": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "warning": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "JobSpec": {
+      "type": "object",
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "delete",
+            "deleteResources",
+            "fixFolderMetadata",
+            "migrate",
+            "move",
+            "pr",
+            "pull",
+            "push",
+            "releaseResources",
+            "test"
+          ]
+        },
+        "delete": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/DeleteJobOptions"
+            }
+          ]
+        },
+        "fixFolderMetadata": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/FixFolderMetadataJobOptions"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "migrate": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/MigrateJobOptions"
+            }
+          ]
+        },
+        "move": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/MoveJobOptions"
+            }
+          ]
+        },
+        "pr": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/PullRequestJobOptions"
+            }
+          ]
+        },
+        "pull": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/SyncJobOptions"
+            }
+          ]
+        },
+        "push": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/ExportJobOptions"
+            }
+          ]
+        },
+        "repository": {
+          "type": "string"
+        },
+        "test": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/TestJobOptions"
+            }
+          ]
+        }
+      }
+    },
+    "JobStatus": {
+      "type": "object",
+      "properties": {
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "finished": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "message": {
+          "type": "string"
+        },
+        "progress": {
+          "type": "number",
+          "format": "double"
+        },
+        "progressUpdates": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "started": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "error",
+            "pending",
+            "success",
+            "warning",
+            "working"
+          ]
+        },
+        "summary": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/JobResourceSummary"
+          }
+        },
+        "url": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/RepositoryURLs"
+            }
+          ]
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "LocalRepositoryConfig": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      }
+    },
+    "ManagedFieldsEntry": {
+      "type": "object",
+      "properties": {
+        "apiVersion": {
+          "type": "string"
+        },
+        "fieldsType": {
+          "type": "string"
+        },
+        "fieldsV1": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/FieldsV1"
+            }
+          ]
+        },
+        "manager": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "subresource": {
+          "type": "string"
+        },
+        "time": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/Time"
+            }
+          ]
+        }
+      }
+    },
+    "MigrateJobOptions": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "generateNewFolderIDs": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "string"
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/ProvisioningResourceRef"
+          }
+        },
+        "skipResourceDeletion": {
+          "type": "boolean"
+        }
+      }
+    },
+    "MoveJobOptions": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ref": {
+          "type": "string"
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/ProvisioningResourceRef"
+          }
+        },
+        "targetPath": {
+          "type": "string"
+        }
+      }
+    },
+    "ObjectMeta": {
+      "type": "object",
+      "properties": {
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "creationTimestamp": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/Time"
+            }
+          ]
+        },
+        "deletionGracePeriodSeconds": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "deletionTimestamp": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/Time"
+            }
+          ]
+        },
+        "finalizers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "generateName": {
+          "type": "string"
+        },
+        "generation": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "managedFields": {
+          "type": "array",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ManagedFieldsEntry"
+              }
+            ]
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "ownerReferences": {
+          "type": "array",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/OwnerReference"
+              }
+            ]
+          }
+        },
+        "resourceVersion": {
+          "type": "string"
+        },
+        "selfLink": {
+          "type": "string"
+        },
+        "uid": {
+          "type": "string"
+        }
+      }
+    },
+    "OwnerReference": {
+      "type": "object",
+      "required": [
+        "apiVersion",
+        "kind",
+        "name",
+        "uid"
+      ],
+      "properties": {
+        "apiVersion": {
+          "type": "string"
+        },
+        "blockOwnerDeletion": {
+          "type": "boolean"
+        },
+        "controller": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "uid": {
+          "type": "string"
+        }
+      }
+    },
+    "ProvisioningResourceRef": {
+      "type": "object",
+      "properties": {
+        "group": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "PullRequestJobOptions": {
+      "type": "object",
+      "properties": {
+        "forkURL": {
+          "type": "string"
+        },
+        "hash": {
+          "type": "string"
+        },
+        "isFork": {
+          "type": "boolean"
+        },
+        "pr": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "PullRequestOptions": {
+      "type": "object",
+      "properties": {
+        "enforceTemplate": {
+          "type": "boolean"
+        },
+        "generateDashboardPreviews": {
+          "type": "boolean"
+        },
+        "titleTemplate": {
+          "type": "string"
+        }
+      }
+    },
+    "QuotaStatus": {
+      "type": "object",
+      "properties": {
+        "maxRepositories": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "maxResourcesPerRepository": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "updatedAt": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "Repository": {
+      "type": "object",
+      "properties": {
+        "apiVersion": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "metadata": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/ObjectMeta"
+            }
+          ]
+        },
+        "secure": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/SecureValues"
+            }
+          ]
+        },
+        "spec": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/RepositorySpec"
+            }
+          ]
+        },
+        "status": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/RepositoryStatus"
+            }
+          ]
+        }
+      }
+    },
+    "RepositorySpec": {
+      "type": "object",
+      "required": [
+        "title",
+        "workflows",
+        "sync",
+        "type"
+      ],
+      "properties": {
+        "bitbucket": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/BitbucketRepositoryConfig"
+            }
+          ]
+        },
+        "branch": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/BranchOptions"
+            }
+          ]
+        },
+        "commit": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/CommitOptions"
+            }
+          ]
+        },
+        "connection": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/ConnectionInfo"
+            }
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "git": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/GitRepositoryConfig"
+            }
+          ]
+        },
+        "github": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/GitHubRepositoryConfig"
+            }
+          ]
+        },
+        "githubEnterprise": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/GitHubEnterpriseRepositoryConfig"
+            }
+          ]
+        },
+        "gitlab": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/GitLabRepositoryConfig"
+            }
+          ]
+        },
+        "local": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/LocalRepositoryConfig"
+            }
+          ]
+        },
+        "pullRequest": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/PullRequestOptions"
+            }
+          ]
+        },
+        "sync": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/SyncOptions"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "bitbucket",
+            "git",
+            "github",
+            "githubEnterprise",
+            "gitlab",
+            "local"
+          ]
+        },
+        "webhook": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/WebhookConfig"
+            }
+          ]
+        },
+        "workflows": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "branch",
+              "write"
+            ]
+          }
+        }
+      }
+    },
+    "RepositoryStatus": {
+      "type": "object",
+      "required": [
+        "observedGeneration",
+        "health",
+        "sync",
+        "webhook"
+      ],
+      "properties": {
+        "conditions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/Condition"
+          }
+        },
+        "deleteError": {
+          "type": "string"
+        },
+        "deletion": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/DeletionStatus"
+            }
+          ]
+        },
+        "fieldErrors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/ErrorDetails"
+          }
+        },
+        "health": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/HealthStatus"
+            }
+          ]
+        },
+        "observedGeneration": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "quota": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/QuotaStatus"
+            }
+          ]
+        },
+        "stats": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/ResourceCount"
+          }
+        },
+        "sync": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/SyncStatus"
+            }
+          ]
+        },
+        "token": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/TokenStatus"
+            }
+          ]
+        },
+        "webhook": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/WebhookStatus"
+            }
+          ]
+        }
+      }
+    },
+    "RepositoryURLs": {
+      "type": "object",
+      "properties": {
+        "compareURL": {
+          "type": "string"
+        },
+        "newPullRequestURL": {
+          "type": "string"
+        },
+        "repositoryURL": {
+          "type": "string"
+        },
+        "sourceURL": {
+          "type": "string"
+        }
+      }
+    },
+    "ResourceCount": {
+      "type": "object",
+      "required": [
+        "group",
+        "resource",
+        "count"
+      ],
+      "properties": {
+        "count": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "group": {
+          "type": "string"
+        },
+        "resource": {
+          "type": "string"
+        }
+      }
+    },
+    "SecureValues": {
+      "type": "object",
+      "properties": {
+        "commitSigningKey": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/com.github.grafana.grafana-app-sdk.resource.InlineSecureValue"
+            }
+          ]
+        },
+        "token": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/com.github.grafana.grafana-app-sdk.resource.InlineSecureValue"
+            }
+          ]
+        },
+        "webhookSecret": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/com.github.grafana.grafana-app-sdk.resource.InlineSecureValue"
+            }
+          ]
+        }
+      }
+    },
+    "SyncJobOptions": {
+      "type": "object",
+      "required": [
+        "incremental"
+      ],
+      "properties": {
+        "incremental": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SyncOptions": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "target"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "intervalSeconds": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "target": {
+          "type": "string",
+          "enum": [
+            "folder",
+            "folderless",
+            "instance"
+          ]
+        }
+      }
+    },
+    "SyncStatus": {
+      "type": "object",
+      "required": [
+        "state",
+        "message"
+      ],
+      "properties": {
+        "finished": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "incremental": {
+          "type": "boolean"
+        },
+        "job": {
+          "type": "string"
+        },
+        "lastChecked": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "lastRef": {
+          "type": "string"
+        },
+        "message": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scheduled": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "started": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "error",
+            "pending",
+            "success",
+            "warning",
+            "working"
+          ]
+        }
+      }
+    },
+    "TestJobOptions": {
+      "type": "object",
+      "properties": {
+        "duration": {
+          "allOf": [
+            {
+              "$ref": "#/components/schemas/Duration"
+            }
+          ]
+        },
+        "progressUpdates": {
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
+    "Time": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "TokenStatus": {
+      "type": "object",
+      "properties": {
+        "expiration": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "lastUpdated": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "WebhookConfig": {
+      "type": "object",
+      "properties": {
+        "baseUrl": {
+          "type": "string"
+        },
+        "disabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "WebhookStatus": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "lastEvent": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "lastRotated": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "subscribedEvents": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "url": {
+          "type": "string"
+        },
+        "uuid": {
+          "type": "string"
+        }
+      }
+    },
+    "com.github.grafana.grafana-app-sdk.resource.InlineSecureValue": {
+      "type": "object",
+      "oneOf": [
+        {
+          "required": [
+            "create"
+          ]
+        },
+        {
+          "required": [
+            "name"
+          ]
+        },
+        {
+          "required": [
+            "remove"
+          ]
+        }
+      ],
+      "not": {
+        "required": [
+          "description"
+        ],
+        "not": {
+          "required": [
+            "create"
+          ]
+        }
+      },
+      "properties": {
+        "create": {
+          "type": "string",
+          "maxLength": 24576,
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 253,
+          "minLength": 1
+        },
+        "remove": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
