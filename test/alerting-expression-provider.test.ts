@@ -624,6 +624,25 @@ test("supports common MySQL-style SQL functions in alert queries", async (contex
   const randomValue = random.instances[0]?.values?.B;
   assert.equal(typeof randomValue, "number");
   assert.ok(randomValue !== undefined && randomValue >= 0 && randomValue < 1);
+  const seededRandom = await evaluateSql("SELECT service, RAND(3) AS value FROM A ORDER BY service");
+  assert.deepEqual(seededRandom.instances.map(({ labels, values }) => ({ labels, value: values.B?.toFixed(14) })), [
+    { labels: { service: "api" }, value: "0.90576975597606" },
+    { labels: { service: "worker" }, value: "0.37307905813035" },
+  ]);
+  const rowSeededRandom = await evaluateSql("SELECT service, RAND(value) AS value FROM A ORDER BY service");
+  assert.deepEqual(rowSeededRandom.instances.map(({ labels, values }) => ({ labels, value: values.B?.toFixed(14) })), [
+    { labels: { service: "api" }, value: "0.15595286540310" },
+    { labels: { service: "worker" }, value: "0.40613597483014" },
+  ]);
+  const repeatedRowSeededRandom = await evaluateSql("SELECT service, RAND(value - value) AS value FROM A ORDER BY service");
+  assert.deepEqual(repeatedRowSeededRandom.instances.map(({ values }) => values.B?.toFixed(14)), ["0.15522042769494", "0.15522042769494"]);
+  const nullSeededRandom = await evaluateSql("SELECT RAND(NULL) AS value FROM A LIMIT 1");
+  assert.equal(nullSeededRandom.instances[0]?.values?.B?.toFixed(14), "0.15522042769494");
+  const constantExpressionSeededRandom = await evaluateSql("SELECT RAND(ABS(3)) AS value FROM A LIMIT 1");
+  assert.equal(constantExpressionSeededRandom.instances[0]?.values?.B?.toFixed(14), "0.90576975597606");
+  const repeatedSeededRandom = await evaluateSql("SELECT service, CAST(RAND(3) = RAND(3) AS INTEGER) AS value FROM A ORDER BY service");
+  assert.deepEqual(repeatedSeededRandom.instances.map(({ values }) => values.B), [1, 1]);
+  await assert.rejects(evaluateSql("SELECT RAND(3, 4) AS value FROM A LIMIT 1"), /RAND accepts at most one seed argument/);
   await assert.rejects(evaluateSql("SELECT COT(0) AS value FROM A LIMIT 1"), /COT result is out of range/);
 
   const nativeSqlFunctions = await evaluateSql(
@@ -753,14 +772,90 @@ test("supports common MySQL-style SQL functions in alert queries", async (contex
     { labels: { service: "api", item: "2" }, state: "Alerting", values: { B: 4 } },
     { labels: { service: "empty" }, state: "NoData" },
   ]);
+  const siblingJsonTable = await evaluateSql(
+    "SELECT CAST(jt.parent_value AS TEXT) AS parent_value, CAST(jt.left_ordinal AS TEXT) AS left_ordinal, CAST(jt.right_ordinal AS TEXT) AS right_ordinal, CAST(jt.left_has_value AS TEXT) AS left_has_value, CAST(jt.right_has_value AS TEXT) AS right_has_value, CAST(jt.left_value AS TEXT) AS left_value, CAST(jt.right_value AS TEXT) AS right_value, COALESCE(jt.left_value, jt.right_value) AS value FROM JSON_TABLE('[{\"a\":1,\"left\":[11,12],\"right\":[21,22]}]', '$[*]' COLUMNS(parent_value INT PATH '$.a', NESTED PATH '$.left[*]' COLUMNS(left_ordinal FOR ORDINALITY, left_has_value TINYINT EXISTS PATH '$', left_value INT PATH '$'), NESTED PATH '$.right[*]' COLUMNS(right_ordinal FOR ORDINALITY, right_has_value TINYINT EXISTS PATH '$', right_value INT PATH '$'))) AS jt ORDER BY jt.left_value IS NULL, jt.left_value, jt.right_value",
+  );
+  assert.deepEqual(siblingJsonTable.instances, [
+    { labels: { parent_value: "1", left_ordinal: "1", left_has_value: "1", left_value: "11" }, state: "Alerting", values: { B: 11 } },
+    { labels: { parent_value: "1", left_ordinal: "2", left_has_value: "1", left_value: "12" }, state: "Alerting", values: { B: 12 } },
+    { labels: { parent_value: "1", right_ordinal: "1", right_has_value: "1", right_value: "21" }, state: "Alerting", values: { B: 21 } },
+    { labels: { parent_value: "1", right_ordinal: "2", right_has_value: "1", right_value: "22" }, state: "Alerting", values: { B: 22 } },
+  ]);
+  const recursiveJsonTable = await evaluateSql(
+    "SELECT jt.service AS service, CAST(jt.group_number AS TEXT) AS group_number, CAST(jt.item_number AS TEXT) AS item_number, CAST(jt.other_number AS TEXT) AS other_number, COALESCE(jt.item, jt.other) AS value FROM JSON_TABLE('[{\"service\":\"api\",\"groups\":[{\"items\":[1,2]},{\"items\":[3]}],\"other\":[9]}]', '$[*]' COLUMNS(service VARCHAR(20) PATH '$.service', NESTED PATH '$.groups[*]' COLUMNS(group_number FOR ORDINALITY, NESTED PATH '$.items[*]' COLUMNS(item_number FOR ORDINALITY, item INT PATH '$')), NESTED PATH '$.other[*]' COLUMNS(other_number FOR ORDINALITY, other INT PATH '$'))) jt ORDER BY jt.other_number IS NOT NULL, jt.group_number, jt.item_number",
+  );
+  assert.deepEqual(recursiveJsonTable.instances, [
+    { labels: { service: "api", group_number: "1", item_number: "1" }, state: "Alerting", values: { B: 1 } },
+    { labels: { service: "api", group_number: "1", item_number: "2" }, state: "Alerting", values: { B: 2 } },
+    { labels: { service: "api", group_number: "2", item_number: "1" }, state: "Alerting", values: { B: 3 } },
+    { labels: { service: "api", other_number: "1" }, state: "Alerting", values: { B: 9 } },
+  ]);
+  const jsonTableErrorDefault = await evaluateSql("SELECT jt.value AS value FROM JSON_TABLE('[{\"value\":{\"nested\":1}}]', '$[*]' COLUMNS(value INT PATH '$.value' DEFAULT '9' ON ERROR)) jt");
+  assert.deepEqual(jsonTableErrorDefault.instances, [{ labels: {}, state: "Alerting", values: { B: 9 } }]);
+  const jsonTableInvalidNumber = await evaluateSql("SELECT jt.value AS value FROM JSON_TABLE('[{\"value\":\"bad\"}]', '$[*]' COLUMNS(value INT PATH '$.value' DEFAULT '9' ON ERROR)) jt");
+  assert.deepEqual(jsonTableInvalidNumber.instances, [{ labels: {}, state: "Alerting", values: { B: 9 } }]);
+  const jsonTableScalarTypes = await evaluateSql("SELECT jt.date_value AS date_value, jt.datetime_value AS datetime_value, jt.time_value AS time_value, jt.payload AS payload, jt.year_value AS value FROM JSON_TABLE('[{\"date\":\"2024-02-29\",\"datetime\":\"2024-02-29 12:34:56.123\",\"time\":\"12:34:56.789\",\"payload\":{\"a\":2},\"year\":2024}]', '$[*]' COLUMNS(date_value DATE PATH '$.date', datetime_value DATETIME(3) PATH '$.datetime', time_value TIME(3) PATH '$.time', payload JSON PATH '$.payload', year_value YEAR PATH '$.year')) jt");
+  assert.deepEqual(jsonTableScalarTypes.instances, [{ labels: { date_value: "2024-02-29", datetime_value: "2024-02-29 12:34:56.123", time_value: "12:34:56.789", payload: "{\"a\":2}" }, state: "Alerting", values: { B: 2024 } }]);
+  const jsonTableBinaryTypes = await evaluateSql("SELECT HEX(jt.fixed_binary) AS fixed_binary, HEX(jt.variable_binary) AS variable_binary, jt.value AS value FROM JSON_TABLE('[{\"fixed\":\"a\",\"variable\":\"a\",\"value\":7}]', '$[*]' COLUMNS(fixed_binary BINARY(3) PATH '$.fixed', variable_binary VARBINARY(3) PATH '$.variable', value INT PATH '$.value')) jt");
+  assert.deepEqual(jsonTableBinaryTypes.instances, [{ labels: { fixed_binary: "610000", variable_binary: "61" }, state: "Alerting", values: { B: 7 } }]);
+  const jsonTableBitEnumSetTypes = await evaluateSql("SELECT HEX(jt.bits) AS bits, HEX(jt.wide_bits) AS wide_bits, jt.choice AS choice, jt.choice_by_index AS choice_by_index, jt.colors AS colors, jt.colors_by_mask AS colors_by_mask, jt.value AS value FROM JSON_TABLE('[{\"bits\":5,\"wide_bits\":257,\"choice\":\"large\",\"choice_index\":1,\"colors\":\"green,red\",\"colors_mask\":5,\"value\":7},{\"bits\":0,\"wide_bits\":1,\"choice\":\"small\",\"choice_index\":2,\"colors\":\"\",\"colors_mask\":0,\"value\":8}]', '$[*]' COLUMNS(bits BIT(3) PATH '$.bits', wide_bits BIT(9) PATH '$.wide_bits', choice ENUM('small', 'large') PATH '$.choice', choice_by_index ENUM('small', 'large') PATH '$.choice_index', colors SET('red', 'blue', 'green') PATH '$.colors', colors_by_mask SET('red', 'blue', 'green') PATH '$.colors_mask', value INT PATH '$.value')) jt ORDER BY jt.value");
+  assert.deepEqual(jsonTableBitEnumSetTypes.instances, [
+    { labels: { bits: "05", wide_bits: "0101", choice: "large", choice_by_index: "small", colors: "red,green", colors_by_mask: "red,green" }, state: "Alerting", values: { B: 7 } },
+    { labels: { bits: "00", wide_bits: "0001", choice: "small", choice_by_index: "large", colors: "", colors_by_mask: "" }, state: "Alerting", values: { B: 8 } },
+  ]);
+  const jsonTableEscapedEnumMember = await evaluateSql("SELECT jt.choice AS choice, 8 AS value FROM JSON_TABLE(JSON_ARRAY(JSON_OBJECT('choice', 'it''s')), '$[*]' COLUMNS(choice ENUM('it''s', 'other') PATH '$.choice')) jt");
+  assert.deepEqual(jsonTableEscapedEnumMember.instances, [{ labels: { choice: "it's" }, state: "Alerting", values: { B: 8 } }]);
+  const jsonTableMaximumBitValue = await evaluateSql("SELECT HEX(jt.bits) AS bits, 9 AS value FROM JSON_TABLE('[{\"bits\":18446744073709551615}]', '$[*]' COLUMNS(bits BIT(64) PATH '$.bits')) jt");
+  assert.deepEqual(jsonTableMaximumBitValue.instances, [{ labels: { bits: "FFFFFFFFFFFFFFFF" }, state: "Alerting", values: { B: 9 } }]);
+  const jsonTableEnumErrorDefault = await evaluateSql("SELECT jt.choice AS choice, jt.value AS value FROM JSON_TABLE('[{\"choice\":\"unknown\",\"value\":9}]', '$[*]' COLUMNS(choice ENUM('small', 'large') PATH '$.choice' DEFAULT '\"small\"' ON ERROR, value INT PATH '$.value')) jt");
+  assert.deepEqual(jsonTableEnumErrorDefault.instances, [{ labels: { choice: "small" }, state: "Alerting", values: { B: 9 } }]);
   await assert.rejects(
     evaluateSql("SELECT jt.value AS value FROM JSON_TABLE('[{\"value\":1}]', '$[*]' COLUMNS(value INT PATH '$.missing' ERROR ON EMPTY)) jt"),
+    /JSON_TABLE column has no match for ON EMPTY/,
+  );
+  await assert.rejects(
+    evaluateSql("SELECT jt.value AS value FROM JSON_TABLE('[{\"value\":1}]', '$[*]' COLUMNS(value BIT(65) PATH '$.value')) jt"),
+    /JSON_TABLE BIT width must be between 1 and 64/,
+  );
+  await assert.rejects(
+    evaluateSql("SELECT jt.service AS service, jt.required_value AS value FROM JSON_TABLE('[{\"service\":\"empty\",\"items\":[]}]', '$[*]' COLUMNS(service VARCHAR(20) PATH '$.service', NESTED PATH '$.items[*]' COLUMNS(required_value INT PATH '$' ERROR ON EMPTY))) jt"),
     /JSON_TABLE column has no match for ON EMPTY/,
   );
   const expandedJsonTable = await evaluateSql("SELECT jt.* FROM JSON_TABLE('[{\"value\":1,\"label\":\"row\"}]', '$[*]' COLUMNS(value INT PATH '$.value', label VARCHAR(5) PATH '$.label')) jt");
   assert.deepEqual(expandedJsonTable.instances, [{ labels: { label: "row" }, state: "Alerting", values: { B: 1 } }]);
   const unqualifiedJsonTable = await evaluateSql("SELECT service, id AS value FROM JSON_TABLE('[{\"id\":10,\"service\":\"api\"},{\"id\":20,\"service\":\"worker\"}]', '$[*]' COLUMNS(id INT PATH '$.id', service VARCHAR(20) PATH '$.service')) jt WHERE id > 10 ORDER BY id");
   assert.deepEqual(unqualifiedJsonTable.instances, [{ labels: { service: "worker" }, state: "Alerting", values: { A: 5, B: 20 } }]);
+  const mixedSourceJsonTable = await evaluateSql("SELECT service, id AS value FROM A CROSS JOIN JSON_TABLE('[{\"id\":10}]', '$[*]' COLUMNS(id INT PATH '$.id')) jt ORDER BY service");
+  assert.deepEqual(mixedSourceJsonTable.instances, [
+    { labels: { service: "api" }, state: "Alerting", values: { A: 4, B: 10 } },
+    { labels: { service: "worker" }, state: "Alerting", values: { A: 5, B: 10 } },
+  ]);
+  const commaSourceJsonTable = await evaluateSql("SELECT service, id AS value FROM A, JSON_TABLE('[{\"id\":10}]', '$[*]' COLUMNS(id INT PATH '$.id')) jt ORDER BY service");
+  assert.deepEqual(commaSourceJsonTable.instances, mixedSourceJsonTable.instances);
+  const cteSourceJsonTable = await evaluateSql("WITH source AS (SELECT service FROM A) SELECT source.service AS service, id AS value FROM source CROSS JOIN JSON_TABLE('[{\"id\":10}]', '$[*]' COLUMNS(id INT PATH '$.id')) jt ORDER BY service");
+  assert.deepEqual(cteSourceJsonTable.instances, mixedSourceJsonTable.instances);
+  const scopedCteJsonTable = await evaluateSql("WITH source AS (SELECT id AS nested_id FROM JSON_TABLE('[{\"id\":1}]', '$[*]' COLUMNS(id INT PATH '$.id')) jt) SELECT id AS value FROM JSON_TABLE('[{\"id\":2}]', '$[*]' COLUMNS(id INT PATH '$.id')) jt");
+  assert.deepEqual(scopedCteJsonTable.instances, [{ labels: {}, state: "Alerting", values: { B: 2 } }]);
+  const scopedSubqueryJsonTable = await evaluateSql("SELECT (SELECT jt.id FROM JSON_TABLE('[{\"id\":1}]', '$[*]' COLUMNS(id INT PATH '$.id')) jt) + (SELECT jt.id FROM JSON_TABLE('[{\"id\":2}]', '$[*]' COLUMNS(id INT PATH '$.id')) jt) AS value FROM A LIMIT 1");
+  assert.deepEqual(scopedSubqueryJsonTable.instances, [{ labels: {}, state: "Alerting", values: { B: 3 } }]);
+  const correlatedScopedJsonTable = await evaluateSql("SELECT (SELECT jt.id) AS value FROM JSON_TABLE('[{\"id\":2}]', '$[*]' COLUMNS(id INT PATH '$.id')) jt LIMIT 1");
+  assert.deepEqual(correlatedScopedJsonTable.instances, [{ labels: {}, state: "Alerting", values: { B: 2 } }]);
+  await assert.rejects(
+    evaluateSql("SELECT jt.id AS value FROM JSON_TABLE('[{\"id\":1}]', '$[*]' COLUMNS(id INT PATH '$.id')) jt CROSS JOIN JSON_TABLE('[{\"id\":2}]', '$[*]' COLUMNS(id INT PATH '$.id')) jt"),
+    /JSON_TABLE table alias jt is duplicated/,
+  );
+  await assert.rejects(
+    evaluateSql("SELECT service, value FROM A CROSS JOIN JSON_TABLE('[{\"value\":10}]', '$[*]' COLUMNS(value INT PATH '$.value')) jt"),
+    /SQL column value is ambiguous/,
+  );
+  await assert.rejects(
+    evaluateSql("WITH source AS (SELECT value FROM A) SELECT value FROM source CROSS JOIN JSON_TABLE('[{\"value\":10}]', '$[*]' COLUMNS(value INT PATH '$.value')) jt"),
+    /SQL column value is ambiguous/,
+  );
+  await assert.rejects(
+    evaluateSql("SELECT id AS value FROM JSON_TABLE('[{\"id\":10}]', '$[*]' COLUMNS(id INT PATH '$.id')) left_table CROSS JOIN JSON_TABLE('[{\"id\":20}]', '$[*]' COLUMNS(id INT PATH '$.id')) right_table"),
+    /SQL column id is ambiguous/,
+  );
   const bareStarJsonTable = await evaluateSql("SELECT * FROM JSON_TABLE('[{\"value\":2,\"label\":\"star\"}]', '$[*]' COLUMNS(value INT PATH '$.value', label VARCHAR(5) PATH '$.label')) jt");
   assert.deepEqual(bareStarJsonTable.instances, [{ labels: { label: "star" }, state: "Alerting", values: { B: 2 } }]);
   const correlatedJsonTable = await evaluateSql("SELECT jt.service AS service, A.value AS value FROM A CROSS JOIN JSON_TABLE(JSON_ARRAY(A.service), '$[*]' COLUMNS(service VARCHAR(20) PATH '$')) AS jt ORDER BY A.service");

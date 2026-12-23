@@ -263,6 +263,87 @@ function normalizeMySqlPosition(query: string): string {
   return copiedUntil === 0 ? query : output + query.slice(copiedUntil);
 }
 
+const mysqlRandConstantKeywords = new Set([
+  "and", "as", "between", "binary", "bit", "bool", "boolean", "case", "char", "date", "datetime", "day", "day_hour",
+  "day_microsecond", "day_minute", "day_second", "decimal", "div", "double", "else", "end", "escape", "exists", "false",
+  "float", "glob", "hour", "hour_microsecond", "hour_minute", "hour_second", "in", "int", "integer", "interval", "is", "json",
+  "like", "match", "microsecond", "minute", "minute_microsecond", "minute_second", "month", "nchar", "not", "null", "or",
+  "real", "regexp", "rlike", "second", "second_microsecond", "signed", "then", "time", "timestamp", "true", "unsigned",
+  "week", "when", "year", "year_month", "current_date", "current_time", "current_timestamp",
+]);
+
+const mysqlRandNonConstantFunctions = new Set(["_grafana_mysql_rand", "rand", "random", "randomblob", "sysdate", "uuid", "uuid_short"]);
+
+function isMySqlConstantRandSeed(expression: string): boolean {
+  for (let index = 0; index < expression.length;) {
+    const character = expression[index]!;
+    if (character === "`") return false;
+    const skipped = skipSqlNonCode(expression, index);
+    if (skipped !== undefined) {
+      index = skipped;
+      continue;
+    }
+    if (character === "@" || character === "?" || character === ":" || character === "$") return false;
+    const numeric = /^(?:0[xX][0-9A-Fa-f]+|0[bB][01]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/.exec(expression.slice(index));
+    if (numeric) {
+      index += numeric[0].length;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(character)) {
+      const start = index;
+      index += 1;
+      while (isSqlWordCharacter(expression[index])) index += 1;
+      const word = expression.slice(start, index).toLowerCase();
+      const next = skipSqlTrivia(expression, index);
+      if (expression[next] === "'" && (word === "b" || word === "n" || word === "x")) continue;
+      if (expression[next] === "(" && mysqlRandNonConstantFunctions.has(word)) return false;
+      if (expression[next] === "(" || mysqlRandConstantKeywords.has(word)) continue;
+      return false;
+    }
+    index += 1;
+  }
+  return true;
+}
+
+function normalizeMySqlRand(query: string, callSiteState = { next: 0 }): string {
+  let output = "";
+  let copiedUntil = 0;
+  for (let index = 0; index < query.length;) {
+    const skipped = skipSqlNonCode(query, index);
+    if (skipped !== undefined) {
+      index = skipped;
+      continue;
+    }
+    if (!/[A-Za-z_]/.test(query[index]!)) {
+      index += 1;
+      continue;
+    }
+    const nameStart = index;
+    index += 1;
+    while (isSqlWordCharacter(query[index])) index += 1;
+    if (query.slice(nameStart, index).toLowerCase() !== "rand") continue;
+    const openIndex = skipSqlTrivia(query, index);
+    if (query[openIndex] !== "(") continue;
+    const closeIndex = findSqlClosingParenthesis(query, openIndex);
+    if (closeIndex < 0) continue;
+    const body = query.slice(openIndex + 1, closeIndex);
+    if (body.trim().length === 0) {
+      index = closeIndex + 1;
+      continue;
+    }
+    const expressions = splitSqlExpressions(body);
+    if (expressions.length !== 1 || expressions[0]!.length === 0) throw new TypeError("RAND accepts at most one seed argument");
+    const seedExpression = normalizeMySqlRand(expressions[0]!, callSiteState);
+    const constant = isMySqlConstantRandSeed(seedExpression);
+    const callSite = callSiteState.next;
+    callSiteState.next += 1;
+    output += query.slice(copiedUntil, nameStart) + `_grafana_mysql_rand(${seedExpression}, ${callSite}, ${constant ? 1 : 0})`;
+    copiedUntil = closeIndex + 1;
+    index = copiedUntil;
+  }
+  return copiedUntil === 0 ? query : output + query.slice(copiedUntil);
+}
+
 function sqlStringLiteral(value: string): string {
   return "'" + value.replaceAll("'", "''") + "'";
 }
@@ -479,6 +560,7 @@ interface JsonTableColumnBinding {
   tableAlias: string;
   referenceAlias: string;
   expression: string;
+  scopeKey: string;
 }
 
 interface JsonTableColumnOptions {
@@ -503,12 +585,194 @@ function sqlIdentifierValue(token: SqlToken | undefined): string | undefined {
   return undefined;
 }
 
+interface SqlSelectScope {
+  key: string;
+  depth: number;
+  tokenIndex: number;
+  parentKey?: string;
+}
+
+interface SqlSelectScopeInfo {
+  keyBySelectToken: Map<number, string>;
+  keyByToken: Map<number, string>;
+  scopesByKey: Map<string, SqlSelectScope>;
+}
+
+function sqlSelectScopeInfo(tokens: SqlToken[]): SqlSelectScopeInfo {
+  const keyBySelectToken = new Map<number, string>();
+  const keyByToken = new Map<number, string>();
+  const scopesByKey = new Map<string, SqlSelectScope>();
+  const activeScopesByDepth = new Map<number, string>();
+  const ordinalByDepth = new Map<number, number>();
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    for (const depth of activeScopesByDepth.keys()) {
+      if (depth > token.depth) activeScopesByDepth.delete(depth);
+    }
+    if (token.value === "select") {
+      const ordinal = ordinalByDepth.get(token.depth) ?? 0;
+      ordinalByDepth.set(token.depth, ordinal + 1);
+      const key = `${token.depth}:${ordinal}`;
+      let parent: SqlSelectScope | undefined;
+      for (const [depth, candidateKey] of activeScopesByDepth) {
+        const candidate = scopesByKey.get(candidateKey)!;
+        if (depth < token.depth && (!parent || depth > parent.depth)) parent = candidate;
+      }
+      keyBySelectToken.set(index, key);
+      scopesByKey.set(key, { key, depth: token.depth, tokenIndex: index, ...(parent ? { parentKey: parent.key } : {}) });
+      activeScopesByDepth.set(token.depth, key);
+    }
+    let currentScopeDepth = -1;
+    let currentScopeKey: string | undefined;
+    for (const [depth, key] of activeScopesByDepth) {
+      if (depth <= token.depth && depth > currentScopeDepth) {
+        currentScopeDepth = depth;
+        currentScopeKey = key;
+      }
+    }
+    if (currentScopeKey) keyByToken.set(index, currentScopeKey);
+  }
+  return { keyBySelectToken, keyByToken, scopesByKey };
+}
+
+function sqlSelectScopeKeyAtToken(tokens: SqlToken[], tokenIndex: number, scopes: SqlSelectScopeInfo): string | undefined {
+  return tokens[tokenIndex] ? scopes.keyByToken.get(tokenIndex) : undefined;
+}
+
+function inferredCteColumnNames(tokens: SqlToken[], start: number, end: number): Set<string> | undefined {
+  const selectIndex = tokens.findIndex((token, index) => index >= start && index < end && token.value === "select");
+  if (selectIndex < 0) return undefined;
+  const depth = tokens[selectIndex]!.depth;
+  const fromIndex = tokens.findIndex((token, index) => index > selectIndex && index < end && token.depth === depth && token.value === "from");
+  const projectionEnd = fromIndex < 0 ? end : fromIndex;
+  let projectionStart = selectIndex + 1;
+  if (tokens[projectionStart]?.value === "distinct" || tokens[projectionStart]?.value === "all") projectionStart += 1;
+  const columns = new Set<string>();
+  let itemStart = projectionStart;
+  for (let itemEnd = projectionStart; itemEnd <= projectionEnd; itemEnd += 1) {
+    const atBoundary = itemEnd === projectionEnd || (tokens[itemEnd]?.depth === depth && tokens[itemEnd]?.value === ",");
+    if (!atBoundary) continue;
+    const itemTokens = tokens.slice(itemStart, itemEnd);
+    if (itemTokens.length === 0) return undefined;
+    const aliasIndex = itemTokens.findIndex((token) => token.depth === depth && token.value === "as");
+    const alias = aliasIndex >= 0 ? sqlIdentifierValue(itemTokens[aliasIndex + 1]) : undefined;
+    const direct = itemTokens.length === 1 ? sqlIdentifierValue(itemTokens[0])
+      : itemTokens.length === 3 && itemTokens[1]?.value === "." ? sqlIdentifierValue(itemTokens[2])
+        : undefined;
+    const name = alias ?? direct;
+    if (!name) return undefined;
+    columns.add(name.toLowerCase());
+    itemStart = itemEnd + 1;
+  }
+  return columns;
+}
+
+function sqlCteSchemas(tokens: SqlToken[]): Map<string, Set<string> | undefined> {
+  const columnsByName = new Map<string, Set<string> | undefined>();
+  const withIndex = tokens.findIndex((token) => token.depth === 0 && token.value === "with");
+  if (withIndex < 0) return columnsByName;
+  let cursor = withIndex + 1;
+  if (tokens[cursor]?.value === "recursive") cursor += 1;
+  while (cursor < tokens.length) {
+    const name = sqlIdentifierValue(tokens[cursor]);
+    if (!name) break;
+    cursor += 1;
+    let declaredColumns: Set<string> | undefined;
+    if (tokens[cursor]?.value === "(") {
+      const columnsClose = tokens[cursor]?.matchingIndex;
+      if (columnsClose === undefined) break;
+      const names = new Set<string>();
+      for (let columnIndex = cursor + 1; columnIndex < columnsClose; columnIndex += 1) {
+        if (tokens[columnIndex]?.value === ",") continue;
+        const column = sqlIdentifierValue(tokens[columnIndex]);
+        if (!column) {
+          declaredColumns = undefined;
+          break;
+        }
+        names.add(column.toLowerCase());
+        declaredColumns = names;
+      }
+      cursor = columnsClose + 1;
+    }
+    if (tokens[cursor]?.value !== "as") break;
+    cursor += 1;
+    if (tokens[cursor]?.value === "not" && tokens[cursor + 1]?.value === "materialized") cursor += 2;
+    else if (tokens[cursor]?.value === "materialized") cursor += 1;
+    if (tokens[cursor]?.value !== "(") break;
+    const bodyClose = tokens[cursor]?.matchingIndex;
+    if (bodyClose === undefined) break;
+    columnsByName.set(name.toLowerCase(), declaredColumns ?? inferredCteColumnNames(tokens, cursor + 1, bodyClose));
+    cursor = bodyClose + 1;
+    if (tokens[cursor]?.value !== ",") break;
+    cursor += 1;
+  }
+  return columnsByName;
+}
+
 function quoteSqlIdentifier(value: string): string {
   return '"' + value.replaceAll('"', '""') + '"';
 }
 
+function sqlStringLiteralValue(token: SqlToken): string | undefined {
+  const quote = token.text[0];
+  if (token.type !== "quoted" || (quote !== "'" && quote !== '"') || token.text.at(-1) !== quote) return undefined;
+  let value = "";
+  for (let index = 1; index < token.text.length - 1; index += 1) {
+    const character = token.text[index]!;
+    if (character === quote && token.text[index + 1] === quote) {
+      value += quote;
+      index += 1;
+      continue;
+    }
+    if (character === "\\" && index + 1 < token.text.length - 1) {
+      index += 1;
+      const escaped = token.text[index]!;
+      value += ({ "0": "\0", b: "\b", n: "\n", r: "\r", t: "\t", Z: "\x1a", "\\": "\\", "'": "'", '"': '"' } as Record<string, string>)[escaped] ?? escaped;
+      continue;
+    }
+    value += character;
+  }
+  return value;
+}
+
+function normalizeJsonTableEnumSetType(sourceType: string, kind: "ENUM" | "SET"): string {
+  const tokens = sqlTokens(sourceType);
+  const opening = tokens[1];
+  const closing = opening?.matchingIndex;
+  if (tokens[0]?.value !== kind.toLowerCase() || opening?.value !== "(" || closing !== tokens.length - 1) {
+    throw new TypeError(`JSON_TABLE does not support column type ${sourceType}`);
+  }
+  const values: string[] = [];
+  let cursor = 2;
+  while (cursor < closing) {
+    const value = sqlStringLiteralValue(tokens[cursor]!);
+    if (value === undefined || kind === "SET" && value.includes(",")) {
+      throw new TypeError(`JSON_TABLE does not support column type ${sourceType}`);
+    }
+    values.push(value);
+    cursor += 1;
+    if (cursor < closing) {
+      if (tokens[cursor]?.value !== ",") throw new TypeError(`JSON_TABLE does not support column type ${sourceType}`);
+      cursor += 1;
+    }
+  }
+  if (values.length === 0 || values.length > (kind === "ENUM" ? 65_535 : 64) || new Set(values.map((value) => value.toLowerCase())).size !== values.length) {
+    throw new TypeError(`JSON_TABLE does not support column type ${sourceType}`);
+  }
+  return kind + ":" + Buffer.from(JSON.stringify(values), "utf8").toString("base64");
+}
+
 function normalizeJsonTableColumnType(sourceType: string): string {
   const type = sourceType.trim().replace(/\s+/g, " ").toUpperCase();
+  const bit = /^BIT(?:\(\s*(\d+)\s*\))?$/.exec(type);
+  if (bit) {
+    const width = bit[1] === undefined ? 1 : Number(bit[1]);
+    if (width < 1 || width > 64) throw new TypeError("JSON_TABLE BIT width must be between 1 and 64");
+    return `BIT(${width})`;
+  }
+  const enumSet = /^\s*(ENUM|SET)\s*\(/i.exec(sourceType);
+  if (enumSet) return normalizeJsonTableEnumSetType(sourceType.trim(), enumSet[1]!.toUpperCase() as "ENUM" | "SET");
+
   const integer = /^(TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|BOOL|BOOLEAN)(?:\s*\(\s*\d+\s*\))?(?:\s+(UNSIGNED|SIGNED))?$/.exec(type);
   if (integer) return integer[2] === "UNSIGNED" ? "UNSIGNED" : "SIGNED";
 
@@ -518,7 +782,7 @@ function normalizeJsonTableColumnType(sourceType: string): string {
   const floating = /^(FLOAT|DOUBLE|REAL)(?:\s+PRECISION)?(?:\(\s*(\d+)\s*\))?$/.exec(type);
   if (floating) return floating[1] === "DOUBLE" ? "DOUBLE" : floating[1] === "REAL" ? "REAL" : floating[2] === undefined ? "FLOAT" : `FLOAT(${floating[2]})`;
 
-  const character = /^(N?CHAR|N?VARCHAR)(?:\(\s*(\d+)\s*\))?(?:\s+CHARACTER SET\s+([A-Z][A-Z0-9_]*))?$/.exec(type);
+  const character = /^(N?CHAR|N?VARCHAR|CHARACTER(?: VARYING)?)(?:\(\s*(\d+)\s*\))?(?:\s+CHARACTER SET\s+([A-Z][A-Z0-9_]*))?$/.exec(type);
   if (character) {
     const kind = character[1]!.startsWith("N") ? "NCHAR" : "CHAR";
     const length = character[2] === undefined ? "" : `(${character[2]})`;
@@ -528,8 +792,11 @@ function normalizeJsonTableColumnType(sourceType: string): string {
   if (/^(TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT)$/.test(type)) return "CHAR";
 
   const binary = /^(VARBINARY|BINARY)(?:\(\s*(\d+)\s*\))?$/.exec(type);
-  if (binary) return binary[2] === undefined ? "BINARY" : `BINARY(${binary[2]})`;
-  if (/^(TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)$/.test(type)) return "BINARY";
+  if (binary) {
+    if (binary[1] === "VARBINARY" && binary[2] === undefined) throw new TypeError("JSON_TABLE VARBINARY columns require a length");
+    return `${binary[1]}(${binary[2] ?? (binary[1] === "BINARY" ? "1" : "")})`;
+  }
+  if (/^(TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)$/.test(type)) return "VARBINARY";
 
   const dateTime = /^(DATETIME|TIMESTAMP)(?:\(\s*(\d+)\s*\))?$/.exec(type);
   if (dateTime) return dateTime[2] === undefined ? "DATETIME" : `DATETIME(${dateTime[2]})`;
@@ -632,6 +899,7 @@ function parseJsonTableColumns(
   definitions: string,
   tableAlias: string,
   allocateNestedAlias: () => string,
+  scopeKey: string,
   referenceAlias = tableAlias,
   requiredBranch?: number,
 ): { bindings: JsonTableColumnBinding[]; joins: string[]; sourceAliases: string[] } {
@@ -667,7 +935,7 @@ function parseJsonTableColumns(
         const branchArgument = requiredBranch === undefined ? "NULL" : String(requiredBranch);
         joins.push(`LEFT JOIN json_each(_grafana_json_table_rows(${quoteSqlIdentifier(tableAlias)}.value, ${nestedDefinition.pathExpression}, ${quoteSqlIdentifier(tableAlias)}.type, ${branchArgument})) AS ${quoteSqlIdentifier(nestedAlias)} ON TRUE`);
       }
-      const nested = parseJsonTableColumns(nestedDefinition.columns, nestedAlias, allocateNestedAlias, referenceAlias, branch);
+      const nested = parseJsonTableColumns(nestedDefinition.columns, nestedAlias, allocateNestedAlias, scopeKey, referenceAlias, branch);
       joins.push(...nested.joins);
       sourceAliases.push(...nested.sourceAliases);
       columns.push(...nested.bindings);
@@ -685,7 +953,7 @@ function parseJsonTableColumns(
       const expression = requiredBranch === undefined
         ? `${quoteSqlIdentifier(tableAlias)}.key + 1`
         : `_grafana_json_table_ordinal(${quoteSqlIdentifier(tableAlias)}.value, ${quoteSqlIdentifier(tableAlias)}.type, ${branchArgument})`;
-      columns.push({ name, tableAlias, referenceAlias, expression });
+      columns.push({ name, tableAlias, referenceAlias, expression, scopeKey });
       continue;
     }
 
@@ -695,62 +963,196 @@ function parseJsonTableColumns(
       throw new TypeError(`JSON_TABLE column ${name} requires PATH or EXISTS PATH`);
     }
     const pathToken = tokens[pathIndex]!;
+    const hasOptionClause = tokens.some((token, index) => token.value === "on" && ["empty", "error"].includes(tokens[index + 1]?.value ?? ""));
+    if (existsIndex >= 0 && hasOptionClause) throw new TypeError(`JSON_TABLE EXISTS PATH column ${name} does not support ON EMPTY or ON ERROR`);
     const typeText = definition.slice(first.end, (existsIndex >= 0 ? tokens[existsIndex]! : pathToken).start).trim();
     if (!typeText) throw new TypeError(`JSON_TABLE column ${name} requires a SQL type`);
     const mysqlType = normalizeJsonTableColumnType(typeText);
     const { pathExpression, options } = parseJsonTableColumnOptions(definition, pathToken);
-    if (existsIndex >= 0 && (options.onEmpty !== "NULL" || options.onError !== "NULL")) {
-      throw new TypeError(`JSON_TABLE EXISTS PATH column ${name} does not support ON EMPTY or ON ERROR`);
-    }
     const sourceValue = `${quoteSqlIdentifier(tableAlias)}.value, ${quoteSqlIdentifier(tableAlias)}.type`;
     const optionArguments = `${sqlStringLiteral(options.onEmpty)}, ${options.emptyDefault}, ${sqlStringLiteral(options.onError)}, ${options.errorDefault}`;
     const expression = existsIndex >= 0
       ? `_grafana_json_table_exists(${sourceValue}, ${pathExpression}, ${sqlStringLiteral(options.onError)}, ${options.errorDefault}, ${branchArgument})`
       : `_grafana_json_table_value(${sourceValue}, ${pathExpression}, ${sqlStringLiteral(mysqlType)}, ${optionArguments}, ${branchArgument})`;
-    columns.push({ name, tableAlias, referenceAlias, expression });
+    columns.push({ name, tableAlias, referenceAlias, expression, scopeKey });
   }
   return { bindings: columns, joins, sourceAliases };
 }
 
-function replaceJsonTableColumnReferences(query: string, bindings: JsonTableColumnBinding[], sourceAliases: string[]): string {
+function replaceJsonTableColumnReferences(
+  query: string,
+  bindings: JsonTableColumnBinding[],
+  sourceAliases: Array<{ alias: string; scopeKey: string }>,
+  tables: readonly SqlTable[],
+): string {
   const tokens = sqlTokens(query);
-  const bindingByAlias = new Map<string, Map<string, JsonTableColumnBinding>>();
-  const bindingByName = new Map<string, JsonTableColumnBinding>();
-  const duplicateNames = new Set<string>();
+  const scopes = sqlSelectScopeInfo(tokens);
+  const bindingsByScope = new Map<string, JsonTableColumnBinding[]>();
   for (const binding of bindings) {
-    const aliasKey = binding.referenceAlias.toLowerCase();
-    let columns = bindingByAlias.get(aliasKey);
-    if (!columns) {
-      columns = new Map();
-      bindingByAlias.set(aliasKey, columns);
-    }
-    columns.set(binding.name.toLowerCase(), binding);
-    const nameKey = binding.name.toLowerCase();
-    if (bindingByName.has(nameKey)) duplicateNames.add(nameKey);
-    else bindingByName.set(nameKey, binding);
+    const scopeBindings = bindingsByScope.get(binding.scopeKey) ?? [];
+    scopeBindings.push(binding);
+    bindingsByScope.set(binding.scopeKey, scopeBindings);
   }
-  for (const name of duplicateNames) bindingByName.delete(name);
 
-  const sourceAliasNames = new Set(sourceAliases.map((alias) => alias.toLowerCase()));
-  const tableSources = tokens.flatMap((token, index) => {
-    if (token.value !== "from" && token.value !== "join") return [];
-    const sourceToken = tokens[index + 1];
-    if (sourceToken?.value !== "json_each" || tokens[index + 2]?.value !== "(") return [false];
-    const closeTokenIndex = tokens[index + 2]?.matchingIndex;
-    if (closeTokenIndex === undefined) return [false];
+  const bindingByScopeAlias = new Map<string, Map<string, Map<string, JsonTableColumnBinding>>>();
+  const bindingByScopeName = new Map<string, Map<string, JsonTableColumnBinding>>();
+  const duplicateNamesByScope = new Map<string, Set<string>>();
+  for (const [scopeKey, scopeBindings] of bindingsByScope) {
+    const byAlias = new Map<string, Map<string, JsonTableColumnBinding>>();
+    const byName = new Map<string, JsonTableColumnBinding>();
+    const duplicates = new Set<string>();
+    for (const binding of scopeBindings) {
+      const aliasKey = binding.referenceAlias.toLowerCase();
+      const aliasColumns = byAlias.get(aliasKey) ?? new Map<string, JsonTableColumnBinding>();
+      aliasColumns.set(binding.name.toLowerCase(), binding);
+      byAlias.set(aliasKey, aliasColumns);
+      const nameKey = binding.name.toLowerCase();
+      if (byName.has(nameKey)) duplicates.add(nameKey);
+      else byName.set(nameKey, binding);
+    }
+    for (const name of duplicates) byName.delete(name);
+    bindingByScopeAlias.set(scopeKey, byAlias);
+    bindingByScopeName.set(scopeKey, byName);
+    duplicateNamesByScope.set(scopeKey, duplicates);
+  }
+
+  const sourceAliasKeys = new Set(sourceAliases.map((source) => source.scopeKey + "\u0000" + source.alias.toLowerCase()));
+  const sourceTokenIndexes: number[] = [];
+  const activeFromDepths = new Set<number>();
+  const fromClauseEndWords = new Set(["where", "group", "order", "having", "limit", "offset", "union", "except", "intersect"]);
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token.value === ")") {
+      for (const depth of activeFromDepths) {
+        if (depth > token.depth) activeFromDepths.delete(depth);
+      }
+      continue;
+    }
+    if (token.value === "from") {
+      activeFromDepths.add(token.depth);
+      sourceTokenIndexes.push(index + 1);
+    } else if (activeFromDepths.has(token.depth) && fromClauseEndWords.has(token.value)) {
+      activeFromDepths.delete(token.depth);
+    } else if (activeFromDepths.has(token.depth) && token.value === "join") {
+      sourceTokenIndexes.push(index + 1);
+    } else if (activeFromDepths.has(token.depth) && token.value === ",") {
+      sourceTokenIndexes.push(index + 1);
+    }
+  }
+
+  const tableSources = sourceTokenIndexes.map((sourceIndex) => {
+    const sourceToken = tokens[sourceIndex];
+    if (sourceToken?.value !== "json_each" || tokens[sourceIndex + 1]?.value !== "(") return false;
+    const closeTokenIndex = tokens[sourceIndex + 1]?.matchingIndex;
+    if (closeTokenIndex === undefined) return false;
     const asToken = tokens[closeTokenIndex + 1];
     const aliasToken = asToken?.value === "as" ? tokens[closeTokenIndex + 2] : asToken;
     const alias = sqlIdentifierValue(aliasToken);
-    return [alias !== undefined && sourceAliasNames.has(alias.toLowerCase())];
+    const scopeKey = sqlSelectScopeKeyAtToken(tokens, sourceIndex, scopes);
+    return alias !== undefined && scopeKey !== undefined && sourceAliasKeys.has(scopeKey + "\u0000" + alias.toLowerCase());
   });
-  const onlyJsonTableSources = tableSources.length > 0 && tableSources.every(Boolean);
+
+  const scopeSourceIndexes = new Map<string, number[]>();
+  for (let index = 0; index < sourceTokenIndexes.length; index += 1) {
+    const scopeKey = sqlSelectScopeKeyAtToken(tokens, sourceTokenIndexes[index]!, scopes);
+    if (!scopeKey) continue;
+    const indexes = scopeSourceIndexes.get(scopeKey) ?? [];
+    indexes.push(index);
+    scopeSourceIndexes.set(scopeKey, indexes);
+  }
+
+  const cteColumnsByName = sqlCteSchemas(tokens);
+  const unqualifiedBindingsByScope = new Map<string, Map<string, JsonTableColumnBinding>>();
+  const ambiguousBindingsByScope = new Map<string, Set<string>>();
+  const onlyJsonTableSourcesByScope = new Map<string, boolean>();
+  for (const [scopeKey] of bindingsByScope) {
+    const sourceIndexes = scopeSourceIndexes.get(scopeKey) ?? [];
+    onlyJsonTableSourcesByScope.set(scopeKey, sourceIndexes.length > 0 && sourceIndexes.every((index) => tableSources[index]));
+    const inputColumnNames = new Set<string>();
+    let hasUnknownTableSource = sourceIndexes.length === 0;
+    for (const sourceIndex of sourceIndexes) {
+      const sourceTokenIndex = sourceTokenIndexes[sourceIndex]!;
+      if (tableSources[sourceIndex]) continue;
+      const sourceName = sqlIdentifierValue(tokens[sourceTokenIndex]);
+      if (sourceName && cteColumnsByName.has(sourceName.toLowerCase())) {
+        const cteColumns = cteColumnsByName.get(sourceName.toLowerCase());
+        if (cteColumns) for (const column of cteColumns) inputColumnNames.add(column);
+        else hasUnknownTableSource = true;
+        continue;
+      }
+      const sourceTable = sourceName ? tables.find((table) => table.name.toLowerCase() === sourceName.toLowerCase()) : undefined;
+      if (!sourceTable) {
+        hasUnknownTableSource = true;
+        continue;
+      }
+      for (const column of sourceTable.columns) inputColumnNames.add(column.name.toLowerCase());
+    }
+    if (hasUnknownTableSource) continue;
+    const byName = bindingByScopeName.get(scopeKey) ?? new Map<string, JsonTableColumnBinding>();
+    const unqualified = new Map<string, JsonTableColumnBinding>();
+    const ambiguous = new Set(duplicateNamesByScope.get(scopeKey) ?? []);
+    for (const [name, binding] of byName) {
+      if (inputColumnNames.has(name)) ambiguous.add(name);
+      else unqualified.set(name, binding);
+    }
+    unqualifiedBindingsByScope.set(scopeKey, unqualified);
+    ambiguousBindingsByScope.set(scopeKey, ambiguous);
+  }
+
+  const sourceAliasesByScope = new Map<string, Set<string>>();
+  for (const sourceIndex of sourceTokenIndexes) {
+    const scopeKey = sqlSelectScopeKeyAtToken(tokens, sourceIndex, scopes);
+    if (!scopeKey) continue;
+    const sourceToken = tokens[sourceIndex]!;
+    let closeIndex = sourceIndex;
+    if (sourceToken.value === "(" || tokens[sourceIndex + 1]?.value === "(") {
+      const openIndex = sourceToken.value === "(" ? sourceIndex : sourceIndex + 1;
+      closeIndex = tokens[openIndex]?.matchingIndex ?? openIndex;
+    }
+    const following = tokens[closeIndex + 1];
+    const reservedSourceWords = new Set(["on", "using", "where", "join", "cross", "left", "right", "inner", "outer", "group", "order", "having", "limit", "offset", "union", "except", "intersect"]);
+    const aliasToken = following?.value === "as" ? tokens[closeIndex + 2]
+      : following && following.type !== "symbol" && !reservedSourceWords.has(following.value)
+        ? following
+        : undefined;
+    const sourceName = sqlIdentifierValue(sourceToken);
+    const aliases = sourceAliasesByScope.get(scopeKey) ?? new Set<string>();
+    if (sourceName) aliases.add(sourceName.toLowerCase());
+    const alias = sqlIdentifierValue(aliasToken);
+    if (alias) aliases.add(alias.toLowerCase());
+    sourceAliasesByScope.set(scopeKey, aliases);
+  }
+
+  const resolveAliasBindings = (scopeKey: string | undefined, alias: string): Map<string, JsonTableColumnBinding> | undefined => {
+    let currentScopeKey = scopeKey;
+    while (currentScopeKey) {
+      const bindings = bindingByScopeAlias.get(currentScopeKey)?.get(alias.toLowerCase());
+      if (bindings) return bindings;
+      if (sourceAliasesByScope.get(currentScopeKey)?.has(alias.toLowerCase())) return undefined;
+      currentScopeKey = scopes.scopesByKey.get(currentScopeKey)?.parentKey;
+    }
+    return undefined;
+  };
+  const resolveQualifiedBinding = (scopeKey: string | undefined, alias: string, column: string): JsonTableColumnBinding | undefined => {
+    return resolveAliasBindings(scopeKey, alias)?.get(column.toLowerCase());
+  };
 
   const projectionAliases = new Set<number>();
   const starReplacements: Array<{ start: number; end: number; text: string }> = [];
   for (let selectIndex = 0; selectIndex < tokens.length; selectIndex += 1) {
     const selectToken = tokens[selectIndex]!;
     if (selectToken.value !== "select") continue;
-    const fromIndex = tokens.findIndex((token, index) => index > selectIndex && token.depth === selectToken.depth && token.value === "from");
+    const scopeKey = scopes.keyBySelectToken.get(selectIndex);
+    let fromIndex = -1;
+    for (let index = selectIndex + 1; index < tokens.length; index += 1) {
+      const token = tokens[index]!;
+      if (token.depth !== selectToken.depth) continue;
+      if (token.value === "from") {
+        fromIndex = index;
+        break;
+      }
+      if (["select", "union", "except", "intersect"].includes(token.value)) break;
+    }
     if (fromIndex < 0) continue;
     let projectionStart = selectIndex + 1;
     if (tokens[projectionStart]?.value === "distinct" || tokens[projectionStart]?.value === "all") projectionStart += 1;
@@ -762,27 +1164,29 @@ function replaceJsonTableColumnReferences(query: string, bindings: JsonTableColu
       if (itemTokens.length === 3 && itemTokens[1]?.value === ".") {
         const alias = sqlIdentifierValue(itemTokens[0]);
         const column = sqlIdentifierValue(itemTokens[2]);
-        const mapped = alias && column ? bindingByAlias.get(alias.toLowerCase())?.get(column.toLowerCase()) : undefined;
+        const mapped = alias && column ? resolveQualifiedBinding(scopeKey, alias, column) : undefined;
         if (mapped) projectionAliases.add(itemTokens[0]!.start);
         if (itemTokens[2]?.value === "*") {
-          const allColumns = alias ? [...(bindingByAlias.get(alias.toLowerCase())?.values() ?? [])] : [];
+          const aliasBindings = alias ? resolveAliasBindings(scopeKey, alias) : undefined;
+          const allColumns = aliasBindings ? [...aliasBindings.values()] : [];
           if (allColumns.length > 0) {
             starReplacements.push({
               start: itemTokens[0]!.start,
               end: itemTokens[2]!.end,
-              text: allColumns.map((binding) => `${binding.expression} AS ${quoteSqlIdentifier(binding.name)}`).join(", "),
+              text: allColumns.map((binding) => binding.expression + " AS " + quoteSqlIdentifier(binding.name)).join(", "),
             });
           }
         }
-      } else if (onlyJsonTableSources && itemTokens.length === 1 && itemTokens[0]?.value === "*") {
+      } else if (scopeKey && onlyJsonTableSourcesByScope.get(scopeKey) && itemTokens.length === 1 && itemTokens[0]?.value === "*") {
+        const allColumns = [...(bindingByScopeName.get(scopeKey)?.values() ?? [])];
         starReplacements.push({
           start: itemTokens[0]!.start,
           end: itemTokens[0]!.end,
-          text: [...bindingByName.values()].map((binding) => `${binding.expression} AS ${quoteSqlIdentifier(binding.name)}`).join(", "),
+          text: allColumns.map((binding) => binding.expression + " AS " + quoteSqlIdentifier(binding.name)).join(", "),
         });
-      } else if (onlyJsonTableSources && itemTokens.length === 1) {
+      } else if (itemTokens.length === 1) {
         const column = sqlIdentifierValue(itemTokens[0]);
-        if (column && bindingByName.has(column.toLowerCase())) projectionAliases.add(itemTokens[0]!.start);
+        if (scopeKey && column && unqualifiedBindingsByScope.get(scopeKey)?.has(column.toLowerCase())) projectionAliases.add(itemTokens[0]!.start);
       }
       itemStart = itemEnd + 1;
     }
@@ -795,23 +1199,30 @@ function replaceJsonTableColumnReferences(query: string, bindings: JsonTableColu
     const columnToken = tokens[index + 2]!;
     const column = sqlIdentifierValue(columnToken);
     if (!column) continue;
-    const binding = bindingByAlias.get(alias.toLowerCase())?.get(column.toLowerCase());
+    const scopeKey = sqlSelectScopeKeyAtToken(tokens, index, scopes);
+    const binding = resolveQualifiedBinding(scopeKey, alias, column);
     if (!binding) continue;
-    const suffix = projectionAliases.has(tokens[index]!.start) ? ` AS ${quoteSqlIdentifier(binding.name)}` : "";
+    const suffix = projectionAliases.has(tokens[index]!.start) ? " AS " + quoteSqlIdentifier(binding.name) : "";
     replacements.push({ start: tokens[index]!.start, end: columnToken.end, text: binding.expression + suffix });
     index += 2;
   }
 
-  if (onlyJsonTableSources) {
+  if (unqualifiedBindingsByScope.size > 0 || ambiguousBindingsByScope.size > 0) {
     const excludedPredecessors = new Set(["as", "from", "join", "cross", "left", "right", "inner", "outer", "using"]);
+    const reservedWords = new Set(["select", "from", "where", "join", "cross", "left", "right", "inner", "outer", "on", "using", "group", "by", "order", "having", "limit", "offset", "union", "except", "intersect", "distinct", "all", "as", "case", "when", "then", "else", "end", "and", "or", "not", "is", "null", "true", "false", "with", "recursive", "window", "over", "partition", "rows", "range", "between", "preceding", "following", "current", "unbounded", "asc", "desc", "collate", "filter", "escape", "like", "glob", "regexp", "match", "in", "exists"]);
     for (let index = 0; index < tokens.length; index += 1) {
       const token = tokens[index]!;
+      const scopeKey = sqlSelectScopeKeyAtToken(tokens, index, scopes);
+      if (!scopeKey) continue;
       const column = sqlIdentifierValue(token);
-      if (!column || (token.type === "quoted" && token.text.startsWith("'"))) continue;
+      if (!column || token.type === "quoted" && token.text.startsWith("'")) continue;
+      if (token.type === "word" && reservedWords.has(token.value)) continue;
       if (tokens[index - 1]?.value === "." || tokens[index + 1]?.value === "." || tokens[index + 1]?.value === "(" || excludedPredecessors.has(tokens[index - 1]?.value ?? "")) continue;
-      const binding = bindingByName.get(column.toLowerCase());
+      const name = column.toLowerCase();
+      if (ambiguousBindingsByScope.get(scopeKey)?.has(name)) throw new TypeError("SQL column " + column + " is ambiguous");
+      const binding = unqualifiedBindingsByScope.get(scopeKey)?.get(name);
       if (!binding) continue;
-      const suffix = projectionAliases.has(token.start) ? ` AS ${quoteSqlIdentifier(binding.name)}` : "";
+      const suffix = projectionAliases.has(token.start) ? " AS " + quoteSqlIdentifier(binding.name) : "";
       replacements.push({ start: token.start, end: token.end, text: binding.expression + suffix });
     }
   }
@@ -828,11 +1239,14 @@ function replaceJsonTableColumnReferences(query: string, bindings: JsonTableColu
   return output + query.slice(copiedUntil);
 }
 
-function normalizeMySqlJsonTable(query: string): string {
+function normalizeMySqlJsonTable(query: string, tables: readonly SqlTable[]): string {
   let output = "";
   let copiedUntil = 0;
+  const queryTokens = sqlTokens(query);
+  const queryScopes = sqlSelectScopeInfo(queryTokens);
   const bindings: JsonTableColumnBinding[] = [];
-  const sourceAliases: string[] = [];
+  const sourceAliases: Array<{ alias: string; scopeKey: string }> = [];
+  const tableAliases = new Map<string, Set<string>>();
   let nestedAliasIndex = 0;
   const allocateNestedAlias = () => {
     let alias: string;
@@ -882,8 +1296,14 @@ function normalizeMySqlJsonTable(query: string): string {
     if (!alias) throw new TypeError("JSON_TABLE requires a table alias");
     const reservedAliasWords = new Set(["where", "join", "left", "right", "inner", "cross", "outer", "on", "using", "group", "order", "having", "limit", "offset", "union", "except", "intersect", "window", "returning"]);
     if (reservedAliasWords.has(alias.toLowerCase())) throw new TypeError("JSON_TABLE requires a table alias");
+    const tableTokenIndex = queryTokens.findIndex((token) => token.start === nameStart);
+    const scopeKey = sqlSelectScopeKeyAtToken(queryTokens, tableTokenIndex, queryScopes) ?? "unscoped";
+    const aliasesInScope = tableAliases.get(scopeKey) ?? new Set<string>();
+    if (aliasesInScope.has(alias.toLowerCase())) throw new TypeError(`JSON_TABLE table alias ${alias} is duplicated`);
+    aliasesInScope.add(alias.toLowerCase());
+    tableAliases.set(scopeKey, aliasesInScope);
 
-    const parsedColumns = parseJsonTableColumns(rowBody.slice(columnsOpen + 1, columnsClose), alias, allocateNestedAlias);
+    const parsedColumns = parseJsonTableColumns(rowBody.slice(columnsOpen + 1, columnsClose), alias, allocateNestedAlias, scopeKey);
     const names = new Set<string>();
     for (const column of parsedColumns.bindings) {
       const name = column.name.toLowerCase();
@@ -891,14 +1311,14 @@ function normalizeMySqlJsonTable(query: string): string {
       names.add(name);
     }
     bindings.push(...parsedColumns.bindings);
-    sourceAliases.push(...parsedColumns.sourceAliases);
+    sourceAliases.push(...parsedColumns.sourceAliases.map((sourceAlias) => ({ alias: sourceAlias, scopeKey })));
     const relation = `json_each(_grafana_json_table_rows(${documentExpression}, ${rowPathExpression})) AS ${quoteSqlIdentifier(alias)}${parsedColumns.joins.length > 0 ? ` ${parsedColumns.joins.join(" ")}` : ""}`;
     output += query.slice(copiedUntil, nameStart) + relation;
     copiedUntil = aliasToken!.end;
     index = copiedUntil;
   }
   const normalized = copiedUntil === 0 ? query : output + query.slice(copiedUntil);
-  return bindings.length === 0 ? normalized : replaceJsonTableColumnReferences(normalized, bindings, sourceAliases);
+  return bindings.length === 0 ? normalized : replaceJsonTableColumnReferences(normalized, bindings, sourceAliases, tables);
 }
 
 const sqlExpressionBoundaries = new Set(["+", "-", "*", "/", "%", ",", "=", "<", ">", "<=", ">=", "!=", "<>", "||", "and", "or", "where", "on", "when", "then", "else", "select", "as", "by", "having", "limit", "offset"]);
@@ -1477,6 +1897,18 @@ const sqlWorkerSource = `
         throw new Error("JSON function received an invalid JSON document");
       }
     };
+    const parseJsonTableDocument = (value) => {
+      try {
+        return JSON.parse(String(value), (key, parsed, context) => {
+          if (typeof parsed === "number" && Number.isInteger(parsed) && !Number.isSafeInteger(parsed) && typeof context?.source === "string" && /^-?\\d+$/.test(context.source)) {
+            return BigInt(context.source);
+          }
+          return parsed;
+        });
+      } catch {
+        throw new Error("JSON_TABLE received an invalid JSON document");
+      }
+    };
     ${sqlDateHelperSource}
     const canonicalJsonValue = (value) => {
       if (Array.isArray(value)) return value.map(canonicalJsonValue);
@@ -1933,14 +2365,34 @@ const sqlWorkerSource = `
         const matched = /^\\s*([+-]?(?:(?:\\d+\\.?\\d*)|(?:\\.\\d+))(?:[eE][+-]?\\d+)?)/.exec(text);
         return matched ? Number(matched[1]) : 0;
       };
+      if (kind === "BIT") {
+        const width = length ?? 1;
+        if (width < 1 || width > 64) throw new Error("JSON_TABLE BIT width must be between 1 and 64");
+        const matched = /^\\s*([+-]?\\d+)\\s*$/.exec(text);
+        const integer = typeof value === "bigint" ? value
+          : typeof value === "boolean" ? BigInt(value ? 1 : 0)
+            : typeof value === "number" && Number.isSafeInteger(value) ? BigInt(value)
+              : matched ? BigInt(matched[1]) : undefined;
+        if (integer === undefined || integer < 0n || integer >= 1n << BigInt(width)) {
+          throw new Error("JSON_TABLE cannot convert a JSON value to " + String(typeValue));
+        }
+        const bytes = Buffer.alloc(Math.ceil(width / 8));
+        let remaining = integer;
+        for (let index = bytes.length - 1; index >= 0; index -= 1) {
+          bytes[index] = Number(remaining & 255n);
+          remaining >>= 8n;
+        }
+        return bytes;
+      }
       if (kind === "CHAR" || kind === "NCHAR") {
         const converted = charset ? mysqlConvertCharset(value, charset) : kind === "NCHAR" ? mysqlConvertCharset(value, "ucs2") : text;
         if (Buffer.isBuffer(converted)) return converted;
         return length === undefined ? converted : [...converted].slice(0, Math.max(0, length)).join("");
       }
-      if (kind === "BINARY") {
+      if (kind === "BINARY" || kind === "VARBINARY") {
         const bytes = Buffer.isBuffer(value) ? value : Buffer.from(text, "utf8");
         if (length === undefined) return bytes;
+        if (kind === "VARBINARY") return bytes.subarray(0, length);
         return bytes.subarray(0, length).length === length ? bytes.subarray(0, length) : Buffer.concat([bytes, Buffer.alloc(Math.max(0, length - bytes.length))]).subarray(0, length);
       }
       if (kind === "SIGNED" || kind === "UNSIGNED") {
@@ -2002,17 +2454,18 @@ const sqlWorkerSource = `
     const jsonTableWrapperKey = "__grafana_json_table_internal_row__";
     const jsonTableWrappedRow = (value, typeValue) => {
       if (value == null || String(typeValue).toLowerCase() !== "object") return null;
-      const parsed = parseJsonDocument(value);
+      const parsed = parseJsonTableDocument(value);
       return jsonIsObject(parsed) && parsed[jsonTableWrapperKey] === true ? parsed : null;
     };
     const jsonTableSourceValue = (value, typeValue) => {
       if (value == null) return null;
       const type = String(typeValue).toLowerCase();
-      if (type === "object" || type === "array") return parseJsonDocument(value);
+      if (type === "object" || type === "array") return parseJsonTableDocument(value);
       if (type === "null") return null;
       if (type === "true") return true;
       if (type === "false") return false;
-      if (type === "integer" || type === "real") return Number(value);
+      if (type === "integer") return typeof value === "bigint" ? value : Number(value);
+      if (type === "real") return Number(value);
       return String(value);
     };
     const jsonTableSourceForBranch = (value, typeValue, expectedBranch) => {
@@ -2028,13 +2481,58 @@ const sqlWorkerSource = `
       return { matched: true, document: wrapper.value, ordinal: wrapper.ordinal };
     };
     const convertJsonTableValue = (value, mysqlTypeValue) => {
-      const mysqlType = String(mysqlTypeValue).toUpperCase();
-      const baseType = mysqlType.split("(")[0];
-      const numericType = ["SIGNED", "UNSIGNED", "DECIMAL", "DOUBLE", "FLOAT", "REAL", "YEAR"].includes(baseType);
+      const mysqlType = String(mysqlTypeValue);
+      const upperType = mysqlType.toUpperCase();
+      const enumSet = /^(ENUM|SET):(.*)$/.exec(mysqlType);
+      const baseType = enumSet ? enumSet[1] : upperType.split("(")[0];
+      const numericType = ["BIT", "SIGNED", "UNSIGNED", "DECIMAL", "DOUBLE", "FLOAT", "REAL", "YEAR"].includes(baseType);
       let source = value;
       if (numericType && typeof source === "boolean") source = source ? 1 : 0;
       if (numericType && typeof source === "string" && (!source.trim() || !Number.isFinite(Number(source.trim())))) {
         throw new Error("JSON_TABLE cannot convert a nonnumeric JSON value to " + mysqlType);
+      }
+      if (enumSet) {
+        const members = JSON.parse(Buffer.from(enumSet[2], "base64").toString("utf8"));
+        if (!Array.isArray(members) || members.some((member) => typeof member !== "string")) {
+          throw new Error("JSON_TABLE received an invalid " + enumSet[1] + " type");
+        }
+        const findMember = (candidate) => members.find((member) => member.toLowerCase() === String(candidate).toLowerCase());
+        const numericIndex = (candidate) => {
+          if (typeof candidate === "bigint") return candidate;
+          if (typeof candidate === "number" && Number.isInteger(candidate)) return BigInt(candidate);
+          if (typeof candidate === "boolean") return BigInt(candidate ? 1 : 0);
+          if (typeof candidate === "string" && /^[+-]?\\d+$/.test(candidate.trim())) return BigInt(candidate.trim());
+          return undefined;
+        };
+        const numericValue = numericIndex(source);
+        if (enumSet[1] === "ENUM") {
+          const member = typeof source === "string" ? findMember(source) : undefined;
+          if (member !== undefined) return member;
+          if (numericValue === 0n) return "";
+          if (numericValue !== undefined && numericValue >= 1n && numericValue <= BigInt(members.length)) return members[Number(numericValue) - 1];
+          throw new Error("JSON_TABLE cannot convert a JSON value to ENUM");
+        }
+        if (typeof source === "string") {
+          const candidates = source === "" ? [] : source.split(",");
+          const selected = new Set<string>();
+          let allMembersMatch = true;
+          for (const candidate of candidates) {
+            const member = findMember(candidate);
+            if (member === undefined) {
+              allMembersMatch = false;
+              break;
+            }
+            selected.add(member);
+          }
+          if (allMembersMatch) return members.filter((member) => selected.has(member)).join(",");
+        }
+        if (numericValue !== undefined && numericValue >= 0n) {
+          const maximum = members.length === 64 ? 0xFFFFFFFFFFFFFFFFn : (1n << BigInt(members.length)) - 1n;
+          if (numericValue <= maximum) {
+            return members.filter((_, index) => (numericValue & (1n << BigInt(index))) !== 0n).join(",");
+          }
+        }
+        throw new Error("JSON_TABLE cannot convert a JSON value to SET");
       }
       const converted = mysqlConvertType(source, mysqlType);
       if (["DATE", "DATETIME", "TIME"].includes(baseType) && converted === null) {
@@ -2045,8 +2543,8 @@ const sqlWorkerSource = `
     };
     const jsonTableDefault = (value, mysqlType) => {
       if (value == null) return null;
-      const parsed = parseJsonDocument(value);
-      return parsed === null ? null : mysqlType === "JSON" ? stringifyJson(parsed) : convertJsonTableValue(parsed, mysqlType);
+      const parsed = parseJsonTableDocument(value);
+      return parsed === null ? null : String(mysqlType).toUpperCase() === "JSON" ? stringifyJson(parsed) : convertJsonTableValue(parsed, mysqlType);
     };
     const handleJsonTableAction = (action, defaultValue, mysqlType, reason) => {
       if (String(action).toUpperCase() === "ERROR") throw new Error("JSON_TABLE " + reason);
@@ -2065,7 +2563,7 @@ const sqlWorkerSource = `
         if (sourceType == null) return "[]";
         document = jsonTableSourceValue(sourceValue, sourceType);
       } else {
-        document = parseJsonDocument(sourceValue);
+        document = parseJsonTableDocument(sourceValue);
       }
       const nodes = selectJsonPath(document, pathValue);
       return stringifyJson(nodes.map((node) => node.value));
@@ -2095,7 +2593,8 @@ const sqlWorkerSource = `
       return source.matched && source.ordinal != null ? sqliteInteger(source.ordinal) : null;
     });
     database.function("_grafana_json_table_value", { deterministic: true }, (sourceValue, sourceType, pathValue, mysqlTypeValue, onEmpty, emptyDefault, onError, errorDefault, expectedBranch) => {
-      const mysqlType = String(mysqlTypeValue).toUpperCase();
+      const mysqlType = String(mysqlTypeValue);
+      const upperMysqlType = mysqlType.toUpperCase();
       let nodes;
       try {
         const source = jsonTableSourceForBranch(sourceValue, sourceType, expectedBranch);
@@ -2111,8 +2610,8 @@ const sqlWorkerSource = `
       const value = nodes[0].value;
       if (value === null) return null;
       try {
-        if ((jsonIsObject(value) || Array.isArray(value)) && mysqlType !== "JSON") throw new Error("JSON_TABLE scalar columns cannot convert arrays or objects");
-        return mysqlType === "JSON" ? stringifyJson(value) : convertJsonTableValue(value, mysqlType);
+        if ((jsonIsObject(value) || Array.isArray(value)) && upperMysqlType !== "JSON") throw new Error("JSON_TABLE scalar columns cannot convert arrays or objects");
+        return upperMysqlType === "JSON" ? stringifyJson(value) : convertJsonTableValue(value, mysqlType);
       } catch {
         return handleJsonTableAction(onError, errorDefault, mysqlType, "column could not convert the JSON value");
       }
@@ -2262,17 +2761,35 @@ const sqlWorkerSource = `
       } while (remaining > 0n);
       return negative ? "-" + result : result;
     });
+    const mysqlRandMaximum = 0x3FFFFFFF;
+    const mysqlRandStreams = new Map();
+    const mysqlRandState = (value) => {
+      const numericSeed = value == null ? 0 : Number(value);
+      const seed = Number.isFinite(numericSeed) ? Math.trunc(numericSeed) >>> 0 : 0;
+      return {
+        seed1: ((Math.imul(seed, 0x10001) + 55555555) >>> 0) % mysqlRandMaximum,
+        seed2: (Math.imul(seed, 0x10000001) >>> 0) % mysqlRandMaximum,
+      };
+    };
+    const mysqlNextRand = (state) => {
+      state.seed1 = (state.seed1 * 3 + state.seed2) % mysqlRandMaximum;
+      state.seed2 = (state.seed1 + state.seed2 + 33) % mysqlRandMaximum;
+      return state.seed1 / mysqlRandMaximum;
+    };
     database.function("rand", { varargs: true }, (...values) => {
       if (values.length === 0) return Math.random();
-      if (values[0] == null) return null;
-      const seed = Number(values[0]);
-      if (!Number.isFinite(seed)) return null;
-      let hash = 2_166_136_261;
-      for (const character of String(Math.trunc(seed))) {
-        hash ^= character.codePointAt(0) ?? 0;
-        hash = Math.imul(hash, 16_777_619);
+      if (values.length !== 1) return null;
+      return mysqlNextRand(mysqlRandState(values[0]));
+    });
+    database.function("_grafana_mysql_rand", (seed, callSite, constant) => {
+      if (!constant) return mysqlNextRand(mysqlRandState(seed));
+      const key = Number(callSite);
+      let state = mysqlRandStreams.get(key);
+      if (state === undefined) {
+        state = mysqlRandState(seed);
+        mysqlRandStreams.set(key, state);
       }
-      return (hash >>> 0) / 4_294_967_296;
+      return mysqlNextRand(state);
     });
     database.function("format", { varargs: true, deterministic: true }, (value, decimalPlaces, localeValue) => {
       if (value == null || decimalPlaces == null) return null;
@@ -3096,7 +3613,13 @@ export async function evaluateAlertingSql(
     throw new TypeError(`SQL expression exceeds the maximum query length (${limits.maxQueryLength})`);
   }
   const tables = buildSqlTables(frameGroups, limits.maxInputCells);
-  const normalizedQuery = normalizeMySqlPosition(normalizeMySqlGroupConcat(normalizeMySqlDateSyntax(normalizeMySqlCastSyntax(normalizeMySqlConvertSyntax(normalizeMySqlJsonTable(query))))));
+  let normalizedQuery = normalizeMySqlJsonTable(query, tables);
+  normalizedQuery = normalizeMySqlConvertSyntax(normalizedQuery);
+  normalizedQuery = normalizeMySqlCastSyntax(normalizedQuery);
+  normalizedQuery = normalizeMySqlDateSyntax(normalizedQuery);
+  normalizedQuery = normalizeMySqlGroupConcat(normalizedQuery);
+  normalizedQuery = normalizeMySqlPosition(normalizedQuery);
+  normalizedQuery = normalizeMySqlRand(normalizedQuery);
   const result = await runSqlWorker(normalizedQuery, tables, limits, signal);
   const columns = result.columns ?? [];
   const rows = result.rows ?? [];
