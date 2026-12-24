@@ -241,3 +241,26 @@ test("serves native and legacy short URL APIs with matching permissions and redi
   const deletedRead = await app.inject({ method: "GET", url: `${collection}/${uid}`, headers: viewerHeaders });
   assert.equal(deletedRead.statusCode, 404);
 });
+
+test("keeps short URL redirects inside Grafana", async (context) => {
+  const { app } = await createShortURLsApp(context);
+  const headers = { authorization: basic() };
+  for (const path of ["d/../../admin", "%2e%2e/admin", "https://evil.example.test/", "\\\\evil.example.test", "http://["]) {
+    const response = await app.inject({ method: "POST", url: "/api/short-urls", headers, payload: { path } });
+    assert.ok(response.statusCode >= 400 && response.statusCode < 500, `${path}: ${response.statusCode} ${response.body}`);
+  }
+
+  const created = await app.inject({
+    method: "POST",
+    url: "/api/short-urls",
+    headers,
+    payload: { path: "d/übersicht/start?var-name=größe 1" },
+  });
+  assert.equal(created.statusCode, 200, created.body);
+  const redirect = await app.inject({ method: "GET", url: `/goto/${created.json().uid}`, headers });
+  assert.equal(redirect.statusCode, 302, redirect.body);
+  assert.equal(
+    redirect.headers.location,
+    "https://grafana.example.test/grafana/d/%C3%BCbersicht/start?var-name=gr%C3%B6%C3%9Fe%201",
+  );
+});

@@ -44,6 +44,23 @@ function normalizeLiveWebSocketLimits(limits: Partial<LiveWebSocketLimits> = {})
   return normalized;
 }
 
+/** How long a connection may stay silent, in milliseconds, before the server gives up on it. */
+export interface LiveConnectionTimings {
+  /** How often the server pings a connected client. */
+  pingIntervalMs: number;
+  /** How long a client has to answer a ping. */
+  pongTimeoutMs: number;
+  /** How long a new socket has to send its `connect` command. */
+  connectTimeoutMs: number;
+}
+
+const DEFAULT_LIVE_CONNECTION_TIMINGS: LiveConnectionTimings = {
+  pingIntervalMs: 25_000,
+  pongTimeoutMs: 8_000,
+  connectTimeoutMs: 15_000,
+};
+const LIVE_MAX_SUBSCRIPTIONS_PER_CONNECTION = 128;
+
 export interface LiveChannelAddress {
   scope: string;
   stream: string;
@@ -237,6 +254,13 @@ interface LiveConnection {
   clientQueueMaxSize: number;
   connected: boolean;
   subscriptions: Map<string, LiveSubscription>;
+  /** How many subscribe commands are still waiting for their provider. */
+  pendingSubscriptions: number;
+  /** The last command still running for each channel. Later commands for that channel wait for it. */
+  pendingCommands: Map<string, Promise<void>>;
+  /** Closes a socket that never connects, and later one that stops answering pings. */
+  deadline?: NodeJS.Timeout;
+  pingTimer?: NodeJS.Timeout;
 }
 
 interface ProtocolCommand {
@@ -343,10 +367,10 @@ function requestOriginAllowed(request: FastifyRequest, config: GrafanaConfig): b
     return true;
   }
   try {
-    const expected = config.rootUrl
-      ? new URL(config.rootUrl).origin
-      : `${request.protocol}://${request.hostname}`;
-    return new URL(origin).origin === expected;
+    const originUrl = new URL(origin);
+    // A page that this server delivered may always connect back to it, whatever name or port it was opened with.
+    return originUrl.host === request.host.toLowerCase() ||
+      (config.rootUrl !== undefined && originUrl.origin === new URL(config.rootUrl).origin);
   } catch {
     return false;
   }
@@ -365,18 +389,13 @@ function requestAuthorization(request: FastifyRequest): string | undefined {
 }
 
 function requestQuery(request: FastifyRequest): Record<string, string | string[]> {
-  const values: Record<string, string | string[]> = {};
+  // A map, because a query parameter can be called `constructor` or `__proto__`.
+  const values = new Map<string, string | string[]>();
   for (const [key, value] of new URL(request.url, "http://grafana.local").searchParams) {
-    const previous = values[key];
-    if (previous === undefined) {
-      values[key] = value;
-    } else if (typeof previous === "string") {
-      values[key] = [previous, value];
-    } else {
-      previous.push(value);
-    }
+    const previous = values.get(key);
+    values.set(key, previous === undefined ? value : [previous, value].flat());
   }
-  return values;
+  return Object.fromEntries(values);
 }
 
 function webSocketBody(raw: RawData): Buffer {
@@ -596,14 +615,7 @@ class LiveResourceWatchQueue {
   }
 }
 
-interface LiveResourceWatchSession {
-  queue: LiveResourceWatchQueue;
-  unsubscribe: () => void;
-  signal?: AbortSignal;
-}
-
 function resourceWatchHandler(resources: ResourceStore): LiveChannelHandler {
-  const sessions = new Map<string, LiveResourceWatchSession>();
   const resolveDefinition = (context: LiveChannelContext):
     | { status: "not-found" | "permission-denied" }
     | { definition: typeof provisioningResourceDefinitions[number]; name?: string; resourceVersion?: string } => {
@@ -646,6 +658,14 @@ function resourceWatchHandler(resources: ResourceStore): LiveChannelHandler {
       }
       : { status: "not-found" };
   };
+  const watch = (
+    context: LiveChannelContext,
+    resolved: Extract<ReturnType<typeof resolveDefinition>, { definition: unknown }>,
+    listener: (event: ResourceWatchEvent) => void,
+  ) => resources.watch(resolved.definition, context.namespace, listener, {
+    ...(resolved.name === undefined ? {} : { name: resolved.name }),
+    ...(resolved.resourceVersion === undefined ? {} : { resourceVersion: resolved.resourceVersion }),
+  });
 
   return {
     onSubscribe(context) {
@@ -653,55 +673,37 @@ function resourceWatchHandler(resources: ResourceStore): LiveChannelHandler {
       if (!("definition" in resolved)) {
         return resolved;
       }
-      const key = channelKey(context.namespace, context.channel);
-      const existing = sessions.get(key);
-      if (existing && !existing.signal?.aborted) {
-        return { status: "ok" };
-      }
-      existing?.unsubscribe();
-      const queue = new LiveResourceWatchQueue();
-      let unsubscribe: () => void;
       try {
-        unsubscribe = resources.watch(resolved.definition, context.namespace, (event) => queue.push(event), {
-          ...(resolved.name === undefined ? {} : { name: resolved.name }),
-          ...(resolved.resourceVersion === undefined ? {} : { resourceVersion: resolved.resourceVersion }),
-        });
+        // Only `run` keeps a watcher, because a subscription that fails after this point never calls it.
+        watch(context, resolved, () => undefined)();
       } catch (error) {
         if (error instanceof ResourceStoreError) {
           return { status: "not-found" };
         }
         throw error;
       }
-      const session: LiveResourceWatchSession = {
-        queue,
-        unsubscribe,
-      };
-      sessions.set(key, session);
       return { status: "ok" };
     },
     onPublish() {
       return { status: "not-found" };
     },
     async run(context) {
-      const key = channelKey(context.namespace, context.channel);
-      const session = sessions.get(key);
-      if (!session) {
+      const resolved = resolveDefinition(context);
+      if (!("definition" in resolved)) {
         return;
       }
-      session.signal = context.signal;
+      const queue = new LiveResourceWatchQueue();
+      const unsubscribe = watch(context, resolved, (event) => queue.push(event));
       try {
         while (!context.signal.aborted) {
-          const event = await session.queue.next(context.signal);
+          const event = await queue.next(context.signal);
           if (!event) {
             return;
           }
           context.publish({ type: event.type, object: event.object });
         }
       } finally {
-        session.unsubscribe();
-        if (sessions.get(key) === session) {
-          sessions.delete(key);
-        }
+        unsubscribe();
       }
     },
   };
@@ -722,9 +724,15 @@ export class GrafanaLiveService {
   private readonly connections = new Set<LiveConnection>();
   private readonly streamRuns = new Map<string, AbortController>();
   private readonly defaultLimits: LiveWebSocketLimits;
+  private readonly timings: LiveConnectionTimings;
 
-  constructor(readonly registry: LiveChannelRegistry, limits: Partial<LiveWebSocketLimits> = {}) {
+  constructor(
+    readonly registry: LiveChannelRegistry,
+    limits: Partial<LiveWebSocketLimits> = {},
+    timings: Partial<LiveConnectionTimings> = {},
+  ) {
     this.defaultLimits = normalizeLiveWebSocketLimits(limits);
+    this.timings = { ...DEFAULT_LIVE_CONNECTION_TIMINGS, ...timings };
   }
 
   get connectionCount(): number {
@@ -785,21 +793,41 @@ export class GrafanaLiveService {
       clientQueueMaxSize: normalizedLimits.clientQueueMaxSize,
       connected: false,
       subscriptions: new Map(),
+      pendingSubscriptions: 0,
+      pendingCommands: new Map(),
     };
     this.connections.add(connection);
+    this.closeUnlessCleared(connection, this.timings.connectTimeoutMs, 3502, "stale");
 
     socket.on("message", (raw, isBinary) => {
       if (isBinary) {
         socket.close(3506, "inappropriate protocol");
         return;
       }
-      const frame = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
-      void this.processFrame(connection, frame).catch(() => {
-        socket.close(3004, "internal server error");
-      });
+      this.processFrame(connection, Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw));
     });
     socket.on("close", () => this.closeConnection(connection));
     socket.on("error", () => this.closeConnection(connection));
+  }
+
+  /** Closes the connection after `delayMs`, unless its deadline is replaced or cleared first. */
+  private closeUnlessCleared(connection: LiveConnection, delayMs: number, code: number, reason: string): void {
+    clearTimeout(connection.deadline);
+    connection.deadline = setTimeout(() => {
+      connection.socket.close(code, reason);
+      // A peer that has gone away never answers the close, so free its slot now.
+      this.closeConnection(connection);
+    }, delayMs);
+    connection.deadline.unref();
+  }
+
+  /** Pings the client regularly. Without this, a half-open connection would hold its slot forever. */
+  private startPinging(connection: LiveConnection): void {
+    connection.pingTimer = setInterval(() => {
+      this.closeUnlessCleared(connection, this.timings.pongTimeoutMs, 3012, "no pong");
+      this.sendToConnection(connection, {});
+    }, this.timings.pingIntervalMs);
+    connection.pingTimer.unref();
   }
 
   private sendToConnection(connection: LiveConnection, message: Record<string, unknown>): void {
@@ -808,7 +836,7 @@ export class GrafanaLiveService {
     }
   }
 
-  private async processFrame(connection: LiveConnection, frame: string): Promise<void> {
+  private processFrame(connection: LiveConnection, frame: string): void {
     const commands = frame.split("\n").filter((line) => line.trim().length > 0);
     for (const line of commands) {
       if (!this.connections.has(connection)) {
@@ -829,6 +857,10 @@ export class GrafanaLiveService {
       }
 
       if (Object.keys(command).length === 0) {
+        // An empty command is the answer to a ping.
+        if (connection.connected) {
+          clearTimeout(connection.deadline);
+        }
         continue;
       }
       const id = command.id;
@@ -846,8 +878,35 @@ export class GrafanaLiveService {
         this.sendToConnection(connection, errorReply(id, protocolError(101, "unauthorized")));
         continue;
       }
-      await this.processCommand(connection, operation, id, command[operation]);
+      this.enqueueCommand(connection, operation, id, command[operation]);
     }
+  }
+
+  /**
+   * Runs the commands for one channel in the order they arrived, so that an unsubscribe cannot overtake the
+   * subscribe before it. Channels do not wait for each other, so one slow provider cannot hold up the rest.
+   */
+  private enqueueCommand(connection: LiveConnection, operation: string, id: number, body: unknown): void {
+    const channel = objectValue(body)?.channel;
+    const key = typeof channel === "string" ? channel : "";
+    const run = async () => {
+      if (!this.connections.has(connection)) {
+        return;
+      }
+      try {
+        await this.processCommand(connection, operation, id, body);
+      } catch {
+        this.sendToConnection(connection, errorReply(id, { ...protocolError(100, "internal server error"), temporary: true }));
+      }
+    };
+    const previous = connection.pendingCommands.get(key);
+    const current = previous ? previous.then(run) : run();
+    connection.pendingCommands.set(key, current);
+    void current.then(() => {
+      if (connection.pendingCommands.get(key) === current) {
+        connection.pendingCommands.delete(key);
+      }
+    });
   }
 
   private async processCommand(
@@ -868,14 +927,18 @@ export class GrafanaLiveService {
         return;
       }
       connection.connected = true;
+      clearTimeout(connection.deadline);
       this.sendToConnection(connection, protocolReply(id, "connect", {
         client: connection.clientId,
         expires: false,
         ttl: 0,
-        ping: 0,
-        pong: false,
+        ping: Math.ceil(this.timings.pingIntervalMs / 1_000),
+        pong: true,
         subs: {},
       }));
+      if (this.connections.has(connection)) {
+        this.startPinging(connection);
+      }
       return;
     }
 
@@ -893,23 +956,36 @@ export class GrafanaLiveService {
         this.sendToConnection(connection, errorReply(id, protocolError(105, "already subscribed")));
         return;
       }
+      if (connection.subscriptions.size + connection.pendingSubscriptions >= LIVE_MAX_SUBSCRIPTIONS_PER_CONNECTION) {
+        this.sendToConnection(connection, errorReply(id, protocolError(106, "limit exceeded")));
+        return;
+      }
       const handler = this.registry.resolve(address);
       if (!handler?.onSubscribe) {
         this.sendToConnection(connection, errorReply(id, protocolError(102, "unknown channel")));
         return;
       }
-      const result = await handler.onSubscribe({
-        identity: connection.identity,
-        namespace: connection.namespace,
-        channel,
-        address,
-        ...(Object.hasOwn(request, "data") ? { data: request.data } : {}),
-      });
+      connection.pendingSubscriptions += 1;
+      let result: LiveSubscribeResult;
+      try {
+        result = await handler.onSubscribe({
+          identity: connection.identity,
+          namespace: connection.namespace,
+          channel,
+          address,
+          ...(Object.hasOwn(request, "data") ? { data: request.data } : {}),
+        });
+      } finally {
+        connection.pendingSubscriptions -= 1;
+      }
       if (result.status !== "ok") {
         this.sendToConnection(connection, errorReply(id, protocolError(
           result.status === "not-found" ? 102 : 103,
           result.status === "not-found" ? "unknown channel" : "permission denied",
         )));
+        return;
+      }
+      if (!this.connections.has(connection)) {
         return;
       }
       const subscription: LiveSubscription = {
@@ -1095,6 +1171,8 @@ export class GrafanaLiveService {
       this.unsubscribe(connection, key);
     }
     this.connections.delete(connection);
+    clearTimeout(connection.deadline);
+    clearInterval(connection.pingTimer);
   }
 }
 
@@ -1141,10 +1219,8 @@ export function registerGrafanaLiveRoutes(options: RegisterLiveRoutesOptions): G
   }
   const authenticatedRequests = new WeakMap<FastifyRequest, AuthenticatedIdentity>();
 
-  const authenticate = async (request: FastifyRequest): Promise<AuthenticatedIdentity | null> => authentication.authenticate(
-    requestAuthorization(request),
-    request.cookies?.[config.auth.loginCookieName],
-  );
+  const authenticate = async (request: FastifyRequest): Promise<AuthenticatedIdentity | null> =>
+    authentication.authenticateRequest(request, requestAuthorization(request));
 
   const identityFor = (request: FastifyRequest): AuthenticatedIdentity | null =>
     authenticatedRequests.get(request) ?? null;

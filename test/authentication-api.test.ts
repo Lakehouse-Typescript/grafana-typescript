@@ -278,3 +278,42 @@ test("expires sessions by maximum lifetime and inactivity", async () => {
   assert.equal(users.rotateSession(inactiveRotationToken, 4_999, 25_000), null);
   database.close();
 });
+
+test("applies X-Grafana-Org-Id to every route and rejects organizations the caller cannot use", async (context) => {
+  const { app, users } = await createAuthenticatedApp(context);
+  const basic = (login: string, password: string) => `Basic ${Buffer.from(`${login}:${password}`).toString("base64")}`;
+  const second = users.createOrganization("Second", 1);
+  const third = users.createOrganization("Third", 1);
+  const member = await users.createUser({
+    login: "member", email: "member@example.test", password: "member-password", organizationId: 1, role: "Admin",
+  });
+  users.addUserToOrganization(member.login, second.id, "Viewer");
+  const as = (organizationId: string, authorization: string, url = "/api/org") =>
+    app.inject({ url, headers: { authorization, "x-grafana-org-id": organizationId } });
+  const memberAuth = basic("member", "member-password");
+
+  assert.equal((await as(String(second.id), memberAuth)).json().name, "Second");
+  assert.equal((await as(String(second.id), memberAuth, "/api/user")).json().orgId, second.id);
+  // The role comes from the requested organization, so an Admin elsewhere is only a Viewer here.
+  assert.equal((await as("1", memberAuth, "/api/org/users")).statusCode, 200);
+  assert.equal((await as(String(second.id), memberAuth, "/api/org/users")).statusCode, 403);
+
+  assert.equal((await as(String(third.id), memberAuth)).statusCode, 403);
+  assert.equal((await as("999", memberAuth)).statusCode, 403);
+  assert.equal((await as("0", memberAuth)).statusCode, 400);
+  assert.equal((await as(String(third.id), basic("admin", "admin"))).json().name, "Third");
+  assert.equal((await as("999", basic("admin", "admin"))).statusCode, 404);
+  assert.equal((await app.inject({ url: "/api/org", headers: { authorization: memberAuth } })).json().name, "Main Org.");
+});
+
+test("hides internal error messages from clients", async (context) => {
+  const { app, users } = await createAuthenticatedApp(context);
+  const { cookies } = await app.inject({ method: "POST", url: "/login", payload: { user: "admin", password: "admin" } });
+  context.after(() => { users.getProfile = UserStore.prototype.getProfile; });
+  users.getProfile = () => { throw new Error("SQLITE_ERROR: no such column: secret"); };
+  const response = await app.inject({ url: "/api/user", cookies: { [cookies[0]!.name]: cookies[0]!.value } });
+  assert.equal(response.statusCode, 500);
+  assert.deepEqual(response.json(), {
+    statusCode: 500, error: "Internal Server Error", message: "Internal server error",
+  });
+});

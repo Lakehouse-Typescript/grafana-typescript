@@ -543,10 +543,7 @@ async function authorizeNamespace(
   teams: TeamStore | undefined,
   config: GrafanaConfig,
 ): Promise<DashboardPreferencesRequestContext | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    request.cookies?.[config.auth.loginCookieName],
-  );
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     unauthorized(reply, config.auth.basicAuthEnabled);
     return null;

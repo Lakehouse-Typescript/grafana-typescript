@@ -126,25 +126,25 @@ function signupEmail(value: unknown): string {
   return email;
 }
 
-function signupVerificationUrl(request: FastifyRequest, config: GrafanaConfig, code: string): string {
-  const configuredRoot = config.rootUrl;
-  const root = configuredRoot
-    ? new URL(configuredRoot)
-    : new URL(`${request.protocol}://${request.hostname}/`);
+/**
+ * Builds a link for an email or invitation. These links carry one-use codes, so the address comes from
+ * configuration and never from the request's Host header, which the sender controls.
+ */
+function publicUrl(request: FastifyRequest, config: GrafanaConfig, path: string): string {
+  const port = config.server.port || request.socket.localPort;
+  const root = new URL(config.rootUrl?.trim() || `http://localhost${port ? `:${port}` : ""}/`);
   if (!root.pathname.endsWith("/")) {
     root.pathname += "/";
   }
-  return new URL(`verify?code=${encodeURIComponent(code)}`, root).toString();
+  return new URL(path, root).toString();
+}
+
+function signupVerificationUrl(request: FastifyRequest, config: GrafanaConfig, code: string): string {
+  return publicUrl(request, config, `verify?code=${encodeURIComponent(code)}`);
 }
 
 function organizationInviteUrl(request: FastifyRequest, config: GrafanaConfig, code: string): string {
-  const root = config.rootUrl
-    ? new URL(config.rootUrl)
-    : new URL(`${request.protocol}://${request.hostname}/`);
-  if (!root.pathname.endsWith("/")) {
-    root.pathname += "/";
-  }
-  return new URL(`invite/${encodeURIComponent(code)}`, root).toString();
+  return publicUrl(request, config, `invite/${encodeURIComponent(code)}`);
 }
 
 function looksLikeEmail(value: string): boolean {
@@ -168,13 +168,7 @@ function frontendAssetHash(values: readonly string[]): string {
 }
 
 function userEmailVerificationUrl(request: FastifyRequest, config: GrafanaConfig, code: string): string {
-  const root = config.rootUrl
-    ? new URL(config.rootUrl)
-    : new URL(`${request.protocol}://${request.hostname}/`);
-  if (!root.pathname.endsWith("/")) {
-    root.pathname += "/";
-  }
-  return new URL(`user/email/update?code=${encodeURIComponent(code)}`, root).toString();
+  return publicUrl(request, config, `user/email/update?code=${encodeURIComponent(code)}`);
 }
 
 function userProfileUrl(config: GrafanaConfig): string {
@@ -394,13 +388,7 @@ export async function registerIdentityRoutes(
       }
 
       const reset = passwordResets.create(profile.id, 60 * 60 * 1_000);
-      const root = config.rootUrl
-        ? new URL(config.rootUrl)
-        : new URL(`${request.protocol}://${request.hostname}/`);
-      if (!root.pathname.endsWith("/")) {
-        root.pathname += "/";
-      }
-      const resetUrl = new URL(`user/password/reset?code=${encodeURIComponent(reset.code)}`, root).toString();
+      const resetUrl = publicUrl(request, config, `user/password/reset?code=${encodeURIComponent(reset.code)}`);
       try {
         await passwordResetEmailProvider.sendPasswordReset({
           email: profile.email,
@@ -540,10 +528,7 @@ export async function registerIdentityRoutes(
   });
 
   app.get("/api/login/ping", async (request, reply) => {
-    const identity = await authentication.authenticate(
-      request.headers.authorization,
-      sessionToken(request, config),
-    );
+    const identity = await authentication.authenticateRequest(request);
     if (!identity && !config.anonymous.enabled) {
       return unauthorized(reply, config.auth.basicAuthEnabled);
     }
@@ -551,10 +536,7 @@ export async function registerIdentityRoutes(
   });
 
   app.get("/api/frontend/assets", async (request, reply) => {
-    const identity = await authentication.authenticate(
-      request.headers.authorization,
-      sessionToken(request, config),
-    );
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       return unauthorized(reply, config.auth.basicAuthEnabled);
     }
@@ -578,23 +560,16 @@ export async function registerIdentityRoutes(
   });
 
   const frontendSettings = async (request: FastifyRequest, reply: FastifyReply) => {
-    const identity = await authentication.authenticate(
-      request.headers.authorization,
-      sessionToken(request, config),
-    );
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       return unauthorized(reply, config.auth.basicAuthEnabled);
     }
     return reply.send(buildFrontendSettings(request, config, identity, dataSources, teams, provisioningAvailable));
   };
   app.get("/api/frontend/settings", frontendSettings);
-  app.get("/api/frontend/settings/", frontendSettings);
 
   app.get("/api/user", async (request, reply) => {
-    const identity = await authentication.authenticate(
-      request.headers.authorization,
-      sessionToken(request, config),
-    );
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       return unauthorized(reply, config.auth.basicAuthEnabled);
     }
@@ -693,6 +668,7 @@ export async function registerIdentityRoutes(
     organizationInvites,
     organizationInviteEmailProvider,
     organizationUserLookupAccess,
+    resources,
   );
   registerAdminOrganizationRoutes(app, users, authentication, config, resources, quotas);
 
@@ -924,6 +900,27 @@ function deleteUserDashboardPreferences(resources: ResourceStore | undefined, na
   }
 }
 
+function removeOrganizationUser(
+  users: UserStore,
+  resources: ResourceStore | undefined,
+  userId: number,
+  organizationId: number,
+): void {
+  if (!resources) {
+    users.removeUserFromOrganization(userId, organizationId);
+    return;
+  }
+  const profile = users.getProfile(userId);
+  resources.withTransaction(() => {
+    users.removeUserFromOrganization(userId, organizationId);
+    deleteUserDashboardPreferences(
+      resources,
+      organizationId === 1 ? "default" : `org-${organizationId}`,
+      profile?.uid ?? "",
+    );
+  });
+}
+
 function userRequestBody(value: unknown): UserRequestBody {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError("The request body must be an object");
@@ -1123,7 +1120,6 @@ function registerUserRoutes(
   };
 
   app.put("/api/user", updateSignedInUser);
-  app.put("/api/user/", updateSignedInUser);
 
   if (config.users?.verifyEmailEnabled && emailUpdateVerifications && userEmailVerificationProvider) {
     app.post("/api/user/email/start-verify", async (request, reply) => {
@@ -1524,10 +1520,7 @@ async function organizationIdentity(
   authentication: AuthenticationService,
   config: GrafanaConfig,
 ): Promise<Awaited<ReturnType<AuthenticationService["authenticate"]>>> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    sessionToken(request, config),
-  );
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     unauthorized(reply, config.auth.basicAuthEnabled);
     return null;
@@ -1674,8 +1667,9 @@ function registerOrganizationRoutes(
   invites?: OrganizationInviteStore,
   inviteEmailProvider?: OrganizationInviteEmailProvider,
   organizationUserLookupAccess?: (identity: AuthenticatedIdentity) => boolean,
+  resources?: ResourceStore,
 ): void {
-  app.get("/api/org/", async (request, reply) => {
+  app.get("/api/org", async (request, reply) => {
     const identity = await organizationIdentity(request, reply, authentication, config);
     if (!identity) {
       return reply;
@@ -2037,7 +2031,9 @@ function registerOrganizationRoutes(
       return reply;
     }
     try {
-      users.removeUserFromOrganization(
+      removeOrganizationUser(
+        users,
+        resources,
         routeId(request.params.userId, "userId"),
         identity.user.organizationId,
       );
@@ -2325,20 +2321,7 @@ function registerAdminOrganizationRoutes(
       if (!canAdministerOrganization(identity, users, organizationId)) {
         return reply.code(403).send({ message: "Access denied" });
       }
-      const profile = users.getProfile(userId);
-      const removeUser = () => {
-        users.removeUserFromOrganization(userId, organizationId);
-        deleteUserDashboardPreferences(
-          resources,
-          organizationId === 1 ? "default" : `org-${organizationId}`,
-          profile?.uid ?? "",
-        );
-      };
-      if (resources) {
-        resources.withTransaction(removeUser);
-      } else {
-        users.removeUserFromOrganization(userId, organizationId);
-      }
+      removeOrganizationUser(users, resources, userId, organizationId);
       return reply.send({ message: "User removed from organization" });
     } catch (error) {
       return serviceAccountError(reply, error);
@@ -2353,10 +2336,7 @@ async function serviceAccountAccess(
   users: UserStore,
   config: GrafanaConfig,
 ): Promise<{ organizationId: number } | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    sessionToken(request, config),
-  );
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     unauthorized(reply, config.auth.basicAuthEnabled);
     return null;

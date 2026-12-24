@@ -30,6 +30,7 @@ export interface GrafanaConfig {
     basicAuthEnabled: boolean;
     disableLogin?: boolean;
     disableLoginForm?: boolean;
+    disableBruteForceLoginProtection?: boolean;
     loginCookieName: string;
     secureCookie: boolean;
     sessionMaximumLifetimeMs: number;
@@ -137,85 +138,87 @@ function parseHiddenUsers(value: string | undefined): string[] {
   return [...new Set(value.split(",").map((login) => login.trim()).filter(Boolean))];
 }
 
-function parseInviteMaxLifetime(value: string | undefined): number {
-  const settingName = "GRAFANA_TYPESCRIPT_USER_INVITE_MAX_LIFETIME_DURATION";
-  if (value === undefined || value.trim() === "") {
-    return DAY_IN_MILLISECONDS;
-  }
+const DURATION_UNITS_MS: Readonly<Record<string, number>> = {
+  ns: 1e-6,
+  us: 1e-3,
+  "µs": 1e-3,
+  ms: 1,
+  s: 1_000,
+  m: 60 * 1_000,
+  h: 60 * 60 * 1_000,
+  d: DAY_IN_MILLISECONDS,
+  w: 7 * DAY_IN_MILLISECONDS,
+  M: 30 * DAY_IN_MILLISECONDS,
+};
 
-  const durationUnits: Record<string, number> = {
-    ns: 1e-6,
-    us: 1e-3,
-    "µs": 1e-3,
-    ms: 1,
-    s: 1_000,
-    m: 60 * 1_000,
-    h: 60 * 60 * 1_000,
-    d: DAY_IN_MILLISECONDS,
-    w: 7 * DAY_IN_MILLISECONDS,
-    M: 30 * DAY_IN_MILLISECONDS,
-  };
-  const duration = value.trim();
+/** Reads a Grafana duration such as `2h30m`, or returns `null` when it is malformed or too large. */
+function parseDurationMs(value: string): number | null {
   const tokenPattern = /(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h|d|w|M)/y;
   let position = 0;
   let totalMilliseconds = 0;
-  while (position < duration.length) {
+  while (position < value.length) {
     tokenPattern.lastIndex = position;
-    const match = tokenPattern.exec(duration);
+    const match = tokenPattern.exec(value);
     if (!match) {
-      throw new Error(`${settingName} must be a valid duration of at least 15m`);
+      return null;
     }
-    totalMilliseconds += Number(match[1]) * (durationUnits[match[2] ?? ""] ?? Number.NaN);
+    totalMilliseconds += Number(match[1]) * DURATION_UNITS_MS[match[2]!]!;
     position = tokenPattern.lastIndex;
   }
-  if (
-    !Number.isSafeInteger(totalMilliseconds) ||
-    totalMilliseconds < MIN_INVITE_LIFETIME_MS
-  ) {
-    throw new Error(`${settingName} must be a valid duration of at least 15m`);
+  return totalMilliseconds <= Number.MAX_SAFE_INTEGER ? totalMilliseconds : null;
+}
+
+function parseInviteMaxLifetime(value: string | undefined): number {
+  const duration = value?.trim();
+  if (!duration) {
+    return DAY_IN_MILLISECONDS;
   }
-  return totalMilliseconds;
+  const milliseconds = parseDurationMs(duration);
+  if (milliseconds === null || !Number.isInteger(milliseconds) || milliseconds < MIN_INVITE_LIFETIME_MS) {
+    throw new Error("GRAFANA_TYPESCRIPT_USER_INVITE_MAX_LIFETIME_DURATION must be a valid duration of at least 15m");
+  }
+  return milliseconds;
 }
 
 function parseVerificationEmailMaxLifetime(value: string | undefined): number {
-  const settingName = "GRAFANA_TYPESCRIPT_VERIFICATION_EMAIL_MAX_LIFETIME_DURATION";
-  if (value === undefined || value.trim() === "") {
+  const duration = value?.trim();
+  if (!duration) {
     return 60 * 60 * 1_000;
   }
-
-  const durationUnits: Record<string, number> = {
-    ns: 1e-6,
-    us: 1e-3,
-    "µs": 1e-3,
-    ms: 1,
-    s: 1_000,
-    m: 60 * 1_000,
-    h: 60 * 60 * 1_000,
-    d: DAY_IN_MILLISECONDS,
-    w: 7 * DAY_IN_MILLISECONDS,
-    M: 30 * DAY_IN_MILLISECONDS,
-  };
-  const duration = value.trim();
-  const tokenPattern = /(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h|d|w|M)/y;
-  let position = 0;
-  let totalMilliseconds = 0;
-  while (position < duration.length) {
-    tokenPattern.lastIndex = position;
-    const match = tokenPattern.exec(duration);
-    if (!match) {
-      throw new Error(`${settingName} must be a valid duration`);
-    }
-    totalMilliseconds += Number(match[1]) * (durationUnits[match[2] ?? ""] ?? Number.NaN);
-    position = tokenPattern.lastIndex;
+  const milliseconds = parseDurationMs(duration);
+  if (milliseconds === null) {
+    throw new Error("GRAFANA_TYPESCRIPT_VERIFICATION_EMAIL_MAX_LIFETIME_DURATION must be a valid duration");
   }
-  if (!Number.isFinite(totalMilliseconds) || totalMilliseconds < 0 || totalMilliseconds > Number.MAX_SAFE_INTEGER) {
-    throw new Error(`${settingName} must be a valid duration`);
-  }
-  return Math.ceil(totalMilliseconds);
+  return Math.ceil(milliseconds);
 }
 
-function parseBoolean(value: string | undefined): boolean {
-  return value?.toLowerCase() === "true" || value === "1";
+const BOOLEAN_SETTING_VALUES: ReadonlyMap<string, boolean> = new Map([
+  ...["1", "t", "true", "y", "yes", "on"].map((value) => [value, true] as const),
+  ...["0", "f", "false", "n", "no", "off"].map((value) => [value, false] as const),
+]);
+
+/** Reads an on/off setting. A misspelled value is an error, because several of these settings control access. */
+function parseBoolean(env: NodeJS.ProcessEnv, name: string, defaultValue = false): boolean {
+  const value = env[name]?.trim().toLowerCase();
+  if (!value) {
+    return defaultValue;
+  }
+  const parsed = BOOLEAN_SETTING_VALUES.get(value);
+  if (parsed === undefined) {
+    throw new Error(`${name} must be true or false`);
+  }
+  return parsed;
+}
+
+function parseRootUrl(value: string | undefined): string | undefined {
+  const rootUrl = value?.trim();
+  if (!rootUrl) {
+    return undefined;
+  }
+  if (!URL.canParse(rootUrl) || !["http:", "https:"].includes(new URL(rootUrl).protocol)) {
+    throw new Error("GRAFANA_TYPESCRIPT_ROOT_URL must be an absolute HTTP or HTTPS URL");
+  }
+  return rootUrl;
 }
 
 function parseQuotaOverrides(value: string | undefined): NonNullable<GrafanaConfig["quotas"]> {
@@ -388,7 +391,7 @@ function parseLokiAlertHistoryConfig(env: NodeJS.ProcessEnv): LokiAlertHistoryCo
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GrafanaConfig {
   const enterpriseCommit = env.GRAFANA_TYPESCRIPT_ENTERPRISE_COMMIT;
-  const rootUrl = env.GRAFANA_TYPESCRIPT_ROOT_URL;
+  const rootUrl = parseRootUrl(env.GRAFANA_TYPESCRIPT_ROOT_URL);
   const encryptionKey = env.GRAFANA_TYPESCRIPT_SECRET_KEY;
   const localRepositoryPaths = parseProvisioningLocalRepositoryPaths(env.GRAFANA_TYPESCRIPT_PROVISIONING_LOCAL_REPOSITORY_PATHS);
   const maxFileSizeBytes = parseProvisioningMaxFileSizeBytes(env.GRAFANA_TYPESCRIPT_PROVISIONING_MAX_FILE_SIZE_BYTES);
@@ -412,34 +415,31 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GrafanaConfig 
       ...(enterpriseCommit ? { enterpriseCommit } : {}),
     },
     anonymous: {
-      enabled: parseBoolean(env.GRAFANA_TYPESCRIPT_ANONYMOUS_ENABLED),
-      hideVersion: parseBoolean(env.GRAFANA_TYPESCRIPT_HIDE_VERSION),
+      enabled: parseBoolean(env, "GRAFANA_TYPESCRIPT_ANONYMOUS_ENABLED"),
+      hideVersion: parseBoolean(env, "GRAFANA_TYPESCRIPT_HIDE_VERSION"),
     },
     security: {
-      disableInitialAdminCreation: parseBoolean(env.GRAFANA_TYPESCRIPT_DISABLE_INITIAL_ADMIN_CREATION),
-      allowOrganizationCreation: env.GRAFANA_TYPESCRIPT_ALLOW_ORG_CREATE === undefined
-        ? true
-        : parseBoolean(env.GRAFANA_TYPESCRIPT_ALLOW_ORG_CREATE),
+      disableInitialAdminCreation: parseBoolean(env, "GRAFANA_TYPESCRIPT_DISABLE_INITIAL_ADMIN_CREATION"),
+      allowOrganizationCreation: parseBoolean(env, "GRAFANA_TYPESCRIPT_ALLOW_ORG_CREATE", true),
       adminUser: env.GRAFANA_TYPESCRIPT_ADMIN_USER || "admin",
       adminPassword: env.GRAFANA_TYPESCRIPT_ADMIN_PASSWORD || "admin",
       adminEmail: env.GRAFANA_TYPESCRIPT_ADMIN_EMAIL || "admin@localhost",
       ...(encryptionKey ? { encryptionKey } : {}),
     },
     auth: {
-      basicAuthEnabled: env.GRAFANA_TYPESCRIPT_BASIC_AUTH_ENABLED !== "false",
-      disableLogin: parseBoolean(env.GRAFANA_TYPESCRIPT_DISABLE_LOGIN),
-      disableLoginForm: parseBoolean(env.GRAFANA_TYPESCRIPT_DISABLE_LOGIN_FORM),
+      basicAuthEnabled: parseBoolean(env, "GRAFANA_TYPESCRIPT_BASIC_AUTH_ENABLED", true),
+      disableLogin: parseBoolean(env, "GRAFANA_TYPESCRIPT_DISABLE_LOGIN"),
+      disableLoginForm: parseBoolean(env, "GRAFANA_TYPESCRIPT_DISABLE_LOGIN_FORM"),
+      disableBruteForceLoginProtection: parseBoolean(env, "GRAFANA_TYPESCRIPT_DISABLE_BRUTE_FORCE_LOGIN_PROTECTION"),
       loginCookieName: env.GRAFANA_TYPESCRIPT_LOGIN_COOKIE_NAME || "grafana_session",
-      secureCookie: parseBoolean(env.GRAFANA_TYPESCRIPT_COOKIE_SECURE),
+      secureCookie: parseBoolean(env, "GRAFANA_TYPESCRIPT_COOKIE_SECURE"),
       sessionMaximumLifetimeMs: 30 * DAY_IN_MILLISECONDS,
       sessionMaximumInactiveMs: 7 * DAY_IN_MILLISECONDS,
     },
     users: {
-      allowSignUp: parseBoolean(env.GRAFANA_TYPESCRIPT_ALLOW_SIGN_UP),
-      verifyEmailEnabled: parseBoolean(env.GRAFANA_TYPESCRIPT_VERIFY_EMAIL),
-      autoAssignOrg: env.GRAFANA_TYPESCRIPT_AUTO_ASSIGN_ORG === undefined
-        ? true
-        : parseBoolean(env.GRAFANA_TYPESCRIPT_AUTO_ASSIGN_ORG),
+      allowSignUp: parseBoolean(env, "GRAFANA_TYPESCRIPT_ALLOW_SIGN_UP"),
+      verifyEmailEnabled: parseBoolean(env, "GRAFANA_TYPESCRIPT_VERIFY_EMAIL"),
+      autoAssignOrg: parseBoolean(env, "GRAFANA_TYPESCRIPT_AUTO_ASSIGN_ORG", true),
       autoAssignOrgId: parsePositiveIntegerSetting(
         env.GRAFANA_TYPESCRIPT_AUTO_ASSIGN_ORG_ID,
         "GRAFANA_TYPESCRIPT_AUTO_ASSIGN_ORG_ID",
@@ -468,9 +468,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GrafanaConfig 
       },
     },
     search: {
-      globalSearchEnabled: parseBoolean(env.GRAFANA_TYPESCRIPT_ENABLE_GLOBAL_SEARCH_API),
-      globalHybridSearchEnabled: parseBoolean(env.GRAFANA_TYPESCRIPT_ENABLE_GLOBAL_HYBRID_SEARCH_API),
-      alertingHybridSearchEnabled: parseBoolean(env.GRAFANA_TYPESCRIPT_ENABLE_ALERTING_HYBRID_SEARCH),
+      globalSearchEnabled: parseBoolean(env, "GRAFANA_TYPESCRIPT_ENABLE_GLOBAL_SEARCH_API"),
+      globalHybridSearchEnabled: parseBoolean(env, "GRAFANA_TYPESCRIPT_ENABLE_GLOBAL_HYBRID_SEARCH_API"),
+      alertingHybridSearchEnabled: parseBoolean(env, "GRAFANA_TYPESCRIPT_ENABLE_ALERTING_HYBRID_SEARCH"),
     },
     ...(env.GRAFANA_TYPESCRIPT_EXTERNAL_RULER_UID || stateHistoryLoki
       ? {
@@ -486,15 +486,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GrafanaConfig 
       ? { provisioning: { localRepositoryPaths, maxFileSizeBytes } }
       : {}),
     snapshots: {
-      enabled: env.GRAFANA_TYPESCRIPT_SNAPSHOTS_ENABLED === undefined
-        ? true
-        : parseBoolean(env.GRAFANA_TYPESCRIPT_SNAPSHOTS_ENABLED),
-      publicMode: parseBoolean(env.GRAFANA_TYPESCRIPT_SNAPSHOT_PUBLIC_MODE),
-      kubernetesApiEnabled: parseBoolean(env.GRAFANA_TYPESCRIPT_ENABLE_KUBERNETES_SNAPSHOTS),
+      enabled: parseBoolean(env, "GRAFANA_TYPESCRIPT_SNAPSHOTS_ENABLED", true),
+      publicMode: parseBoolean(env, "GRAFANA_TYPESCRIPT_SNAPSHOT_PUBLIC_MODE"),
+      kubernetesApiEnabled: parseBoolean(env, "GRAFANA_TYPESCRIPT_ENABLE_KUBERNETES_SNAPSHOTS"),
     },
     quotas: {
       ...parseQuotaOverrides(env.GRAFANA_TYPESCRIPT_QUOTA_OVERRIDES),
-      legacyEnabled: parseBoolean(env.GRAFANA_TYPESCRIPT_QUOTAS_ENABLED),
+      legacyEnabled: parseBoolean(env, "GRAFANA_TYPESCRIPT_QUOTAS_ENABLED"),
     },
     live: {
       maxConnections: parseLiveMaxConnections(env.GRAFANA_TYPESCRIPT_LIVE_MAX_CONNECTIONS),

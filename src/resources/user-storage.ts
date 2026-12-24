@@ -92,5 +92,4 @@ export function registerUserStorageDiscovery(app: FastifyInstance): void {
     ],
   });
   app.get(path, discovery);
-  app.get(`${path}/`, discovery);
 }

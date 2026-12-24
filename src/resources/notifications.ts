@@ -289,15 +289,16 @@ export function validateNotificationResourceBody(
   }
   objectField(body.metadata, "metadata");
   const spec = objectField(body.spec, "spec");
-  if (definition === notificationConfigDefinition) {
+  // Alpha definitions are copies of these, so compare the resource name and not the object.
+  if (definition.resource === notificationConfigDefinition.resource) {
     validateConfigSpec(spec);
-  } else if (definition === inhibitionRuleDefinition) {
+  } else if (definition.resource === inhibitionRuleDefinition.resource) {
     validateInhibitionRuleSpec(spec);
-  } else if (definition === routingTreeDefinition) {
+  } else if (definition.resource === routingTreeDefinition.resource) {
     validateRoutingTreeSpec(spec);
-  } else if (definition === templateGroupDefinition) {
+  } else if (definition.resource === templateGroupDefinition.resource) {
     validateTemplateGroupSpec(spec);
-  } else if (definition === timeIntervalDefinition) {
+  } else if (definition.resource === timeIntervalDefinition.resource) {
     validateTimeIntervalSpec(spec);
   }
 }
@@ -353,7 +354,7 @@ function isRfc3339(value: string): boolean {
 }
 
 export function validateNotificationStatus(definition: ResourceDefinition, status: Record<string, unknown>): void {
-  if (definition !== notificationConfigDefinition) {
+  if (definition.resource !== notificationConfigDefinition.resource) {
     invalid("status", `${definition.kind} does not expose a status subresource`);
   }
   validateConfigStatus(status);

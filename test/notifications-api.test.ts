@@ -340,3 +340,47 @@ test("serves v0alpha1 notification resources over the shared store", async (cont
   assert.equal(schemas.statusCode, 200, schemas.body);
   assert.equal(schemas.json().apiVersion, "notifications.alerting.grafana.app/v0alpha1");
 });
+
+test("validates v0alpha1 notification resources like the preferred version", async (context) => {
+  const app = await createNotificationsApp(context);
+  const authorization = basic();
+  const group = "notifications.alerting.grafana.app";
+  const invalidSpecs = [
+    ["timeintervals", "TimeInterval", { time_intervals: "always" }],
+    ["routingtrees", "RoutingTree", { defaults: { receiver: "email" }, routes: "nope" }],
+    ["templategroups", "TemplateGroup", { title: "Template", content: 5, kind: "grafana" }],
+    ["inhibitionrules", "InhibitionRule", { source_matchers: "nope" }],
+  ] as const;
+  for (const version of ["v0alpha1", "v1beta1"]) {
+    for (const [resource, kind, spec] of invalidSpecs) {
+      const response = await app.inject({
+        method: "POST",
+        url: `/apis/${group}/${version}/namespaces/default/${resource}`,
+        headers: { authorization },
+        payload: { apiVersion: `${group}/${version}`, kind, metadata: { name: "invalid" }, spec },
+      });
+      assert.equal(response.statusCode, 422, `${version} ${resource}: ${response.body}`);
+    }
+  }
+
+  const configs = (version: string) => `/apis/${group}/${version}/namespaces/default/configs`;
+  const created = await app.inject({
+    method: "POST",
+    url: configs("v1beta1"),
+    headers: { authorization },
+    payload: { apiVersion: `${group}/v1beta1`, kind: "Config", metadata: { name: "default" }, spec: {} },
+  });
+  assert.equal(created.statusCode, 201, created.body);
+  const updateStatus = async (status: Record<string, unknown>) => {
+    const current = await app.inject({ method: "GET", url: `${configs("v0alpha1")}/default`, headers: { authorization } });
+    return await app.inject({
+      method: "PUT",
+      url: `${configs("v0alpha1")}/default/status`,
+      headers: { authorization },
+      payload: { ...current.json(), status },
+    });
+  };
+  const updated = await updateStatus({ observedGeneration: 1 });
+  assert.equal(updated.statusCode, 200, updated.body);
+  assert.equal((await updateStatus({ observedGeneration: -1 })).statusCode, 422);
+});

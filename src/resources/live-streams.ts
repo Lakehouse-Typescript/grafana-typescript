@@ -259,7 +259,9 @@ function parseInfluxLine(line: string): InfluxMetric {
     throw new TypeError("Influx timestamp is out of range");
   }
 
-  return { measurement, tags, fields, timestampNanoseconds, timestampMilliseconds };
+  // A repeated field keeps its last value, because a frame has one cell for each field.
+  const uniqueFields = [...new Map(fields.map((field) => [field.name, field])).values()];
+  return { measurement, tags, fields: uniqueFields, timestampNanoseconds, timestampMilliseconds };
 }
 
 function parseInfluxMetrics(body: string): InfluxMetric[] {
@@ -389,6 +391,16 @@ function cloneFrame(frame: LiveTelemetryFrame): LiveTelemetryFrame {
   return structuredClone(frame);
 }
 
+/** Drops the counts from more than a minute ago. The map is in time order, so this stops at the first recent one. */
+function pruneRateBuckets(rateBuckets: Map<number, number>, now: number): void {
+  for (const second of rateBuckets.keys()) {
+    if (second > now - 60) {
+      return;
+    }
+    rateBuckets.delete(second);
+  }
+}
+
 export class InMemoryLivePushProvider implements LivePushProvider {
   private readonly channels = new Map<string, Map<string, CachedManagedChannel>>();
   readonly channelHandler: LiveChannelHandler;
@@ -415,12 +427,9 @@ export class InMemoryLivePushProvider implements LivePushProvider {
     return [...channels.entries()]
       .map(([channel, cached]) => {
         let minuteRate = 0;
-        for (const [second, count] of cached.rateBuckets) {
-          if (second > now - 60) {
-            minuteRate += count;
-          } else {
-            cached.rateBuckets.delete(second);
-          }
+        pruneRateBuckets(cached.rateBuckets, now);
+        for (const count of cached.rateBuckets.values()) {
+          minuteRate += count;
         }
         return {
           channel,
@@ -479,6 +488,7 @@ export class InMemoryLivePushProvider implements LivePushProvider {
         const schemaChanged = !current || current.schema !== schema;
         const rateBuckets = current?.rateBuckets ?? new Map<number, number>();
         const second = Math.floor(Date.now() / 1000);
+        pruneRateBuckets(rateBuckets, second);
         rateBuckets.set(second, (rateBuckets.get(second) ?? 0) + 1);
         namespaceChannels.set(channel, { frame: cloneFrame(frame), schema, rateBuckets });
         this.publish(context.namespace, channel, schemaChanged ? frame : { data: frame.data });

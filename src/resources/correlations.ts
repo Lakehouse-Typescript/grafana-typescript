@@ -56,7 +56,6 @@ export function registerCorrelationDiscovery(app: FastifyInstance): void {
     }],
   });
   app.get(path, discovery);
-  app.get(`${path}/`, discovery);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

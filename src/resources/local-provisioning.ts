@@ -6,6 +6,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
 import { DEFAULT_PROVISIONING_MAX_FILE_SIZE_BYTES } from "../config.js";
 import { classicDashboardToV2Spec } from "./classic-dashboard.js";
+import { ensureNestingDepth } from "./nesting.js";
 import type { ProvisioningActionContext, ProvisioningActionProvider } from "./provisioning.js";
 import { provisioningGroup, provisioningResourceDefinitions } from "./provisioning.js";
 import { ResourceStoreError, type ApiResource, type ResourceDefinition, type ResourceStore } from "./resource-store.js";
@@ -132,6 +133,7 @@ function isClassicDashboardDocument(value: Record<string, unknown>): boolean {
 }
 
 function parsedRepositoryResource(filePath: string, value: unknown): ParsedRepositoryResource {
+  ensureNestingDepth(value);
   const input = asRecord(value);
   if (input && isClassicDashboardDocument(input)) {
     return classicDashboardResource(filePath, input);
@@ -256,7 +258,7 @@ function isSafeRepositoryPath(filePath: string, readable: boolean): boolean {
   const isDirectory = filePath === "" || filePath.endsWith("/");
   const normalized = isDirectory ? filePath.replace(/\/$/, "") : filePath;
   const parts = normalized === "" ? [] : normalized.split("/");
-  if (parts.length > 8 || parts.some((part) => part === "" || part === "." || part === ".." || part.startsWith("."))) {
+  if (parts.length > 8 || parts.some((part) => part === "" || part === "." || part === ".." || part.startsWith(".") || part.length > 255)) {
     return false;
   }
   if (isDirectory) {
@@ -331,6 +333,8 @@ function resourceType(definition: ResourceDefinition, classic?: "dashboard"): Re
 }
 
 export class LocalProvisioningActionProvider implements ProvisioningActionProvider {
+  private lastWrite: Promise<unknown> = Promise.resolve();
+
   constructor(
     private readonly allowedPaths: readonly string[],
     private readonly store?: ResourceStore,
@@ -385,41 +389,53 @@ export class LocalProvisioningActionProvider implements ProvisioningActionProvid
         if (context.operation === "getRepositoryFilesWithPath") {
           return { body: await this.readRepositoryFile(context, repository, context.params.path ?? "") };
         }
-        if (context.operation === "createRepositoryFilesWithPath") {
-          const filePath = context.params.path ?? "";
-          const originalPath = context.query.get("originalPath") ?? "";
-          if (originalPath) {
-            if (originalPath.endsWith("/") !== filePath.endsWith("/")) {
-              throw new ResourceStoreError(400, "BadRequest", "A move cannot change a file into a directory or a directory into a file", {
-                field: "originalPath",
-              });
-            }
-            if (originalPath.endsWith("/")) {
-              throw new ResourceStoreError(405, "MethodNotAllowed", "Directory moves are not available for the configured repository path");
-            }
-            return { body: await this.moveRepositoryFile(context, repository, filePath, originalPath) };
-          }
-          if (filePath.endsWith("/")) {
-            return { body: await this.createRepositoryDirectory(context, repository, filePath) };
-          }
-          return { body: await this.createRepositoryFile(context, repository) };
-        }
-        if (context.operation === "replaceRepositoryFilesWithPath") {
-          if ((context.params.path ?? "").endsWith("/")) {
-            return { body: await this.replaceRepositoryDirectory(context, repository) };
-          }
-          return { body: await this.replaceRepositoryFile(context, repository) };
-        }
-        if ((context.params.path ?? "").endsWith("/")) {
-          throw new ResourceStoreError(405, "MethodNotAllowed", "Directory delete operations are not available for the configured repository path");
-        }
-        return { body: await this.deleteRepositoryFile(context, repository) };
+        return { body: await this.serializeWrite(() => this.writeRepository(context, repository)) };
       }
     }
     if (this.fallback) {
       return this.fallback.execute(context);
     }
     throw new ResourceStoreError(503, "ServiceUnavailable", "No provider is configured for this Provisioning action");
+  }
+
+  /** Files share folders and repository roots can overlap, so writes run one at a time instead of per file. */
+  private serializeWrite<Result>(operation: () => Promise<Result>): Promise<Result> {
+    const result = this.lastWrite.then(operation);
+    this.lastWrite = result.catch(() => undefined);
+    return result;
+  }
+
+  private async writeRepository(
+    context: ProvisioningActionContext,
+    repository: LocalRepositoryContext,
+  ): Promise<Record<string, unknown>> {
+    const filePath = context.params.path ?? "";
+    if (context.operation === "createRepositoryFilesWithPath") {
+      const originalPath = context.query.get("originalPath") ?? "";
+      if (originalPath) {
+        if (originalPath.endsWith("/") !== filePath.endsWith("/")) {
+          throw new ResourceStoreError(400, "BadRequest", "A move cannot change a file into a directory or a directory into a file", {
+            field: "originalPath",
+          });
+        }
+        if (originalPath.endsWith("/")) {
+          throw new ResourceStoreError(405, "MethodNotAllowed", "Directory moves are not available for the configured repository path");
+        }
+        return this.moveRepositoryFile(context, repository, filePath, originalPath);
+      }
+      return filePath.endsWith("/")
+        ? this.createRepositoryDirectory(context, repository, filePath)
+        : this.createRepositoryFile(context, repository);
+    }
+    if (context.operation === "replaceRepositoryFilesWithPath") {
+      return filePath.endsWith("/")
+        ? this.replaceRepositoryDirectory(context, repository)
+        : this.replaceRepositoryFile(context, repository);
+    }
+    if (filePath.endsWith("/")) {
+      throw new ResourceStoreError(405, "MethodNotAllowed", "Directory delete operations are not available for the configured repository path");
+    }
+    return this.deleteRepositoryFile(context, repository);
   }
 
   private async testLocalRepository(
@@ -669,6 +685,7 @@ export class LocalProvisioningActionProvider implements ProvisioningActionProvid
     const previous = this.tryParseRepositoryResource(filePath, originalData);
     const parentPath = dirname(filePath) === "." ? "" : dirname(filePath).replaceAll(sep, "/");
     const preparedFolders = await this.prepareFolderHierarchy(repository, parentPath);
+    let fileReplaced = false;
     try {
       const data = serializeResourceDocument(filePath, cleanResourceDocument(parsed.fileDocument));
       const responseDocument = structuredClone(document);
@@ -683,6 +700,7 @@ export class LocalProvisioningActionProvider implements ProvisioningActionProvid
       this.validateResourceDocument(repository, responseDocument, definition);
       const action = this.store?.get(definition, repository.namespace, resourceName(responseDocument, filePath)) ? "update" : "create";
       await this.writeFileAtomically(absolutePath, data, false);
+      fileReplaced = true;
       let stored: ApiResource | undefined;
       if (repository.syncEnabled) {
         stored = this.storeSyncedDocuments(repository, preparedFolders.documents, {
@@ -699,7 +717,9 @@ export class LocalProvisioningActionProvider implements ProvisioningActionProvid
         ...(stored ? { upsert: stored } : {}),
       });
     } catch (error) {
-      await this.writeFileAtomically(absolutePath, originalData, false);
+      if (fileReplaced) {
+        await this.writeFileAtomically(absolutePath, originalData, false);
+      }
       await preparedFolders.rollback();
       throw error;
     }
@@ -1032,6 +1052,13 @@ export class LocalProvisioningActionProvider implements ProvisioningActionProvid
       const folderDefinition = this.resourceTools?.resolveDefinition("folder.grafana.app/v1", "Folder");
       if (folderDefinition) {
         this.resourceTools?.authorizeResource(context.identity, folderDefinition, repository.namespace, folderUid, action, folderUids);
+      }
+    }
+    const dashboardUid = definition.group === "annotation.grafana.app" ? asRecord(document.spec)?.dashboardUID : undefined;
+    if (typeof dashboardUid === "string" && dashboardUid) {
+      const dashboardDefinition = this.resourceTools?.resolveDefinition("dashboard.grafana.app/v2", "Dashboard");
+      if (dashboardDefinition) {
+        this.resourceTools?.authorizeResource(context.identity, dashboardDefinition, repository.namespace, dashboardUid, action);
       }
     }
   }

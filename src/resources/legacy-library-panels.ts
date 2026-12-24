@@ -2,13 +2,21 @@ import { createHash, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import type { GrafanaConfig } from "../config.js";
+import { UserStoreError } from "../error-definitions.js";
 import { AuthenticationService, type AuthenticatedIdentity } from "../identity/authentication.js";
+import type { TeamStore } from "../identity/team-store.js";
 import type { UserStore } from "../identity/user-store.js";
 import {
   libraryPanelAlphaDefinition,
   libraryPanelDefinition,
   validateLibraryPanelResource,
 } from "./library-panels.js";
+import {
+  createResourcePermissionResolver,
+  effectiveResourcePermission,
+  permissionAllows,
+  type ResourcePermissionAction,
+} from "./permissions.js";
 import {
   ResourceStore,
   ResourceStoreError,
@@ -67,6 +75,9 @@ function apiError(reply: FastifyReply, error: unknown) {
       : error.reason === "Conflict" ? 412 : error.statusCode;
     return legacyError(reply, status, error.message);
   }
+  if (error instanceof UserStoreError) {
+    return legacyError(reply, error.statusCode, error.message);
+  }
   throw error;
 }
 
@@ -76,12 +87,14 @@ async function authorizeLegacyLibraryPanel(
   authentication: AuthenticationService,
   users: UserStore,
   config: GrafanaConfig,
-  permission: "read" | "write",
 ): Promise<AuthenticatedIdentity | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    request.cookies?.[config.auth.loginCookieName],
-  );
+  let identity: AuthenticatedIdentity | null;
+  try {
+    identity = await authentication.authenticateRequest(request);
+  } catch (error) {
+    apiError(reply, error);
+    return null;
+  }
   if (!identity) {
     if (config.auth.basicAuthEnabled) {
       reply.header("WWW-Authenticate", 'Basic realm="Grafana"');
@@ -97,11 +110,45 @@ async function authorizeLegacyLibraryPanel(
     legacyError(reply, 403, "The authenticated identity does not have access to this organization");
     return null;
   }
-  if (permission === "write" && !identity.user.serverAdmin && identity.user.organizationRole === "Viewer") {
-    legacyError(reply, 403, "The authenticated identity does not have write access");
-    return null;
-  }
   return identity;
+}
+
+function ensureAccess(
+  reply: FastifyReply,
+  store: ResourceStore,
+  teams: TeamStore | undefined,
+  identity: AuthenticatedIdentity,
+  definition: ResourceDefinition,
+  uid: string,
+  action: ResourcePermissionAction,
+): boolean {
+  const namespace = legacyNamespace(identity.user.organizationId);
+  if (permissionAllows(
+    effectiveResourcePermission(store, teams, identity, definition, folderResourceDefinition, namespace, uid),
+    action,
+  )) {
+    return true;
+  }
+  legacyError(reply, 403, `The authenticated identity does not have ${action} access`);
+  return false;
+}
+
+/** The top level has no folder whose grants could allow a write, so the organization role decides there. */
+function ensureFolderWrite(
+  reply: FastifyReply,
+  store: ResourceStore,
+  teams: TeamStore | undefined,
+  identity: AuthenticatedIdentity,
+  targetFolderUid: string,
+): boolean {
+  if (targetFolderUid) {
+    return ensureAccess(reply, store, teams, identity, folderResourceDefinition, targetFolderUid, "write");
+  }
+  if (identity.user.serverAdmin || identity.user.organizationRole === "Admin" || identity.user.organizationRole === "Editor") {
+    return true;
+  }
+  legacyError(reply, 403, "The authenticated identity does not have write access");
+  return false;
 }
 
 function folderUid(resource: ApiResource): string {
@@ -211,10 +258,11 @@ function collectLibraryPanelUIDs(value: unknown, destination: Set<string>): void
 
 function dashboardConnections(store: ResourceStore, namespace: string): Map<string, PanelConnection[]> {
   const connections = new Map<string, PanelConnection[]>();
+  const snapshots = store.listClassicDashboardSnapshots(namespace);
   for (const dashboard of store.list(dashboardResourceDefinition, namespace).items) {
     const refs = new Set<string>();
     collectLibraryPanelUIDs(dashboard.spec, refs);
-    const snapshot = store.getClassicDashboardSnapshot(namespace, dashboard.metadata.name);
+    const snapshot = snapshots.get(dashboard.metadata.name);
     if (snapshot) collectLibraryPanelUIDs(snapshot.data, refs);
     const connection = { dashboard, legacyDashboardId: snapshot?.id ?? 0 };
     for (const uid of refs) {
@@ -403,9 +451,10 @@ export function registerLegacyLibraryPanelRoutes(
   authentication: AuthenticationService,
   users: UserStore,
   config: GrafanaConfig,
+  teams?: TeamStore,
 ): void {
   app.post<{ Body: unknown }>("/api/library-elements", async (request, reply) => {
-    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config, "write");
+    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config);
     if (!identity) return reply;
     try {
       const body = asRecord(request.body);
@@ -422,6 +471,7 @@ export function registerLegacyLibraryPanelRoutes(
       const targetFolderUid = resolveFolderUid(store, namespace, body);
       if (targetFolderUid === null) throw new ResourceStoreError(400, "Invalid", "folderId could not be resolved", { field: "folderId" });
       validateFolderUid(store, namespace, targetFolderUid);
+      if (!ensureFolderWrite(reply, store, teams, identity, targetFolderUid)) return reply;
       const annotations: Record<string, string> = {
         [createdByAnnotation]: identity.user.uid,
         [updatedByAnnotation]: identity.user.uid,
@@ -440,7 +490,7 @@ export function registerLegacyLibraryPanelRoutes(
   });
 
   app.get("/api/library-elements", async (request, reply) => {
-    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config, "read");
+    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config);
     if (!identity) return reply;
     try {
       const namespace = legacyNamespace(identity.user.organizationId);
@@ -450,12 +500,15 @@ export function registerLegacyLibraryPanelRoutes(
       const types = queryString(query, "typeFilter").split(",").map((type) => type.trim()).filter(Boolean);
       const kind = queryString(query, "kind");
       const excludedUID = queryString(query, "excludeUid");
-      const resources = store.list(libraryPanelDefinition, namespace).items;
+      const permissionFor = createResourcePermissionResolver(store, teams, identity, folderResourceDefinition, namespace);
+      const resources = store.list(libraryPanelDefinition, namespace).items
+        .filter((resource) => permissionAllows(permissionFor(libraryPanelDefinition, resource), "read"));
       const connections = dashboardConnections(store, namespace);
+      const folderTitles = new Map(store.list(folderResourceDefinition, namespace).items.map((folder) =>
+        [folder.metadata.name, typeof folder.spec.title === "string" ? folder.spec.title : ""]));
       const filtered = resources.filter((resource) => {
         const resourceFolder = folderUid(resource);
-        const folder = resourceFolder ? store.get(folderResourceDefinition, namespace, resourceFolder) : null;
-        const folderTitle = folder ? (typeof folder.spec.title === "string" ? folder.spec.title : "") : "General";
+        const folderTitle = folderTitles.get(resourceFolder) ?? "General";
         const panel = asRecord(resource.spec.panel) ?? {};
         const panelType = typeof panel.type === "string" ? panel.type : "";
         return (kind === "" || kind === "1") &&
@@ -483,10 +536,12 @@ export function registerLegacyLibraryPanelRoutes(
   });
 
   app.get<{ Params: LibraryElementParams }>("/api/library-elements/name/:name", async (request, reply) => {
-    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config, "read");
+    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config);
     if (!identity) return reply;
     const namespace = legacyNamespace(identity.user.organizationId);
-    const resources = store.list(libraryPanelDefinition, namespace).items.filter((resource) => resource.spec.title === request.params.name);
+    const permissionFor = createResourcePermissionResolver(store, teams, identity, folderResourceDefinition, namespace);
+    const resources = store.list(libraryPanelDefinition, namespace).items.filter((resource) =>
+      resource.spec.title === request.params.name && permissionAllows(permissionFor(libraryPanelDefinition, resource), "read"));
     if (resources.length === 0) return legacyError(reply, 404, "Library element not found");
     const connections = dashboardConnections(store, namespace);
     return reply.send({
@@ -495,25 +550,26 @@ export function registerLegacyLibraryPanelRoutes(
   });
 
   const getConnections = async (request: FastifyRequest<{ Params: LibraryElementParams }>, reply: FastifyReply) => {
-    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config, "read");
+    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config);
     if (!identity) return reply;
     const namespace = legacyNamespace(identity.user.organizationId);
     const resource = store.get(libraryPanelDefinition, namespace, request.params.uid ?? "");
     if (!resource) return legacyError(reply, 404, "Library element not found");
+    if (!ensureAccess(reply, store, teams, identity, libraryPanelDefinition, resource.metadata.name, "read")) return reply;
     const connections = dashboardConnections(store, namespace).get(resource.metadata.name) ?? [];
     return reply.send({
       result: connections.map((connection) => connectionDTO(users, resource, connection, identity.user.organizationId)),
     });
   };
   app.get<{ Params: LibraryElementParams }>("/api/library-elements/:uid/connections", getConnections);
-  app.get<{ Params: LibraryElementParams }>("/api/library-elements/:uid/connections/", getConnections);
 
   app.get<{ Params: LibraryElementParams }>("/api/library-elements/:uid", async (request, reply) => {
-    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config, "read");
+    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config);
     if (!identity) return reply;
     const namespace = legacyNamespace(identity.user.organizationId);
     const resource = store.get(libraryPanelDefinition, namespace, request.params.uid ?? "");
     if (!resource) return legacyError(reply, 404, "Library element not found");
+    if (!ensureAccess(reply, store, teams, identity, libraryPanelDefinition, resource.metadata.name, "read")) return reply;
     const connections = dashboardConnections(store, namespace);
     return reply.send({
       result: legacyElementDTO(store, users, namespace, identity.user.organizationId, resource, connections),
@@ -521,7 +577,7 @@ export function registerLegacyLibraryPanelRoutes(
   });
 
   app.patch<{ Params: LibraryElementParams; Body: unknown }>("/api/library-elements/:uid", async (request, reply) => {
-    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config, "write");
+    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config);
     if (!identity) return reply;
     try {
       const body = asRecord(request.body);
@@ -531,6 +587,7 @@ export function registerLegacyLibraryPanelRoutes(
       const namespace = legacyNamespace(identity.user.organizationId);
       const existing = store.get(libraryPanelDefinition, namespace, uid);
       if (!existing) return legacyError(reply, 404, "Library element not found");
+      if (!ensureAccess(reply, store, teams, identity, libraryPanelDefinition, uid, "write")) return reply;
       if (body.uid !== undefined && body.uid !== uid) {
         throw new ResourceStoreError(400, "Invalid", "changing the uid of a library element is not supported", { field: "uid" });
       }
@@ -549,6 +606,7 @@ export function registerLegacyLibraryPanelRoutes(
       const targetFolderUid = resolveFolderUid(store, namespace, body, currentFolderUid);
       if (targetFolderUid === null) throw new ResourceStoreError(400, "Invalid", "folderId could not be resolved", { field: "folderId" });
       validateFolderUid(store, namespace, targetFolderUid);
+      if (targetFolderUid !== currentFolderUid && !ensureFolderWrite(reply, store, teams, identity, targetFolderUid)) return reply;
       const annotations = { ...existing.metadata.annotations };
       if (targetFolderUid) annotations[folderAnnotation] = targetFolderUid;
       else delete annotations[folderAnnotation];
@@ -568,12 +626,13 @@ export function registerLegacyLibraryPanelRoutes(
   });
 
   app.delete<{ Params: LibraryElementParams }>("/api/library-elements/:uid", async (request, reply) => {
-    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config, "write");
+    const identity = await authorizeLegacyLibraryPanel(request, reply, authentication, users, config);
     if (!identity) return reply;
     const namespace = legacyNamespace(identity.user.organizationId);
     const uid = request.params.uid ?? "";
     const resource = store.get(libraryPanelDefinition, namespace, uid);
     if (!resource) return legacyError(reply, 404, "Library element not found");
+    if (!ensureAccess(reply, store, teams, identity, libraryPanelDefinition, uid, "write")) return reply;
     const connections = dashboardConnections(store, namespace).get(uid) ?? [];
     if (connections.length > 0) return legacyError(reply, 403, "The library element has connections");
     try {

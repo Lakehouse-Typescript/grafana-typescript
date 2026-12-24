@@ -48,10 +48,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-function sessionToken(request: FastifyRequest, config: GrafanaConfig): string | undefined {
-  return request.cookies?.[config.auth.loginCookieName] || undefined;
-}
-
 function organizationIdFromNamespace(namespace: string): number | null {
   if (namespace === "default") {
     return 1;
@@ -172,7 +168,7 @@ async function namespaceContext(
   users: UserStore,
   config: GrafanaConfig,
 ): Promise<{ identity: AuthenticatedIdentity; organizationId: number } | null> {
-  const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     unauthorized(reply, config.auth.basicAuthEnabled);
     return null;

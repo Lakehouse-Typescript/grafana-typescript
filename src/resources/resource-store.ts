@@ -84,6 +84,7 @@ interface StoredResourceWatchEvent extends ResourceWatchEvent {
 }
 
 const resourceWatchHistoryLimit = 1_024;
+const maximumSelectorLength = 8_192;
 
 interface ResourceWatchSubscription {
   group: string;
@@ -358,7 +359,12 @@ function invalidSelector(selector: string, field: string): never {
   throw new ResourceStoreError(400, "BadRequest", `The ${field} selector is invalid`, { selector, field });
 }
 
+type SelectorMatcher = (resource: ApiResource) => boolean;
+
 function selectorExpressions(selector: string, field: string): string[] {
+  if (selector.length > maximumSelectorLength) {
+    throw new ResourceStoreError(400, "BadRequest", `The ${field} selector exceeds ${maximumSelectorLength} characters`, { field });
+  }
   const expressions: string[] = [];
   let depth = 0;
   let start = 0;
@@ -386,49 +392,53 @@ function selectorExpressions(selector: string, field: string): string[] {
   return expressions;
 }
 
-function matchesLabelSelector(labels: Record<string, string>, selector: string | undefined): boolean {
-  if (!selector?.trim()) {
-    return true;
+function labelRequirement(expression: string, invalid: () => never): (labels: Record<string, string>) => boolean {
+  const requireKey = (value: string): string => {
+    const key = value.trim();
+    return !key || key.includes(" ") ? invalid() : key;
+  };
+
+  const valuesStart = expression.endsWith(")") ? expression.lastIndexOf("(") : -1;
+  if (valuesStart >= 0) {
+    const prefix = expression.slice(0, valuesStart).trimEnd();
+    const operator = ["notin", "in"].find((candidate) => prefix.endsWith(candidate));
+    const keyPart = operator ? prefix.slice(0, -operator.length) : "";
+    if (operator && keyPart !== keyPart.trimEnd()) {
+      const key = requireKey(keyPart);
+      const values = new Set(expression.slice(valuesStart + 1, -1).split(",").map((entry) => entry.trim()));
+      if (values.has("")) {
+        invalid();
+      }
+      const included = (labels: Record<string, string>) => Object.hasOwn(labels, key) && values.has(labels[key]!);
+      return operator === "in" ? included : (labels) => !included(labels);
+    }
   }
 
-  return selectorExpressions(selector, "label").every((expression) => {
-    const setMatch = /^(.+?)\s+(in|notin)\s*\(([^()]*)\)$/.exec(expression);
-    if (setMatch) {
-      const key = setMatch[1]?.trim();
-      const values = setMatch[3]?.split(",").map((entry) => entry.trim()) ?? [];
-      if (!key || values.some((entry) => !entry)) {
-        invalidSelector(selector, "label");
-      }
-      const included = Object.hasOwn(labels, key) && values.includes(labels[key]!);
-      return setMatch[2] === "in" ? included : !included;
+  const equals = ["==", "!=", "="].find((candidate) => expression.includes(candidate));
+  if (!equals) {
+    if (expression.startsWith("!")) {
+      const key = requireKey(expression.slice(1));
+      return (labels) => !Object.hasOwn(labels, key);
     }
+    const key = requireKey(expression);
+    return (labels) => Object.hasOwn(labels, key);
+  }
 
-    const equals = expression.includes("==") ? "==" : expression.includes("!=") ? "!=" : expression.includes("=") ? "=" : undefined;
-    if (!equals) {
-      if (expression.startsWith("!")) {
-        const key = expression.slice(1).trim();
-        if (!key || key.includes(" ")) {
-          invalidSelector(selector, "label");
-        }
-        return !Object.hasOwn(labels, key);
-      }
-      if (!expression || expression.includes(" ")) {
-        invalidSelector(selector, "label");
-      }
-      return Object.hasOwn(labels, expression);
-    }
+  const position = expression.indexOf(equals);
+  const key = requireKey(expression.slice(0, position));
+  const value = expression.slice(position + equals.length).trim();
+  return equals === "!="
+    ? (labels) => !Object.hasOwn(labels, key) || labels[key] !== value
+    : (labels) => labels[key] === value;
+}
 
-    const position = expression.indexOf(equals);
-    const key = expression.slice(0, position).trim();
-    const value = expression.slice(position + equals.length).trim();
-    if (!key || key.includes(" ")) {
-      invalidSelector(selector, "label");
-    }
-    if (equals === "!=") {
-      return !Object.hasOwn(labels, key) || labels[key] !== value;
-    }
-    return labels[key] === value;
-  });
+function labelSelectorMatcher(selector: string | undefined): SelectorMatcher {
+  if (!selector?.trim()) {
+    return () => true;
+  }
+  const requirements = selectorExpressions(selector, "label")
+    .map((expression) => labelRequirement(expression, () => invalidSelector(selector, "label")));
+  return (resource) => requirements.every((matches) => matches(resource.metadata.labels));
 }
 
 function fieldValue(resource: ApiResource, field: string): unknown {
@@ -442,25 +452,20 @@ function fieldValue(resource: ApiResource, field: string): unknown {
   return value;
 }
 
-function matchesFieldSelector(
-  resource: ApiResource,
-  selector: string | undefined,
-  definition: ResourceDefinition,
-): boolean {
+function fieldSelectorMatcher(selector: string | undefined, definition: ResourceDefinition): SelectorMatcher {
   if (!selector?.trim()) {
-    return true;
+    return () => true;
   }
   const selectableFields = new Set(["metadata.name", "metadata.namespace", ...(definition.selectableFields ?? [])]);
-  return selectorExpressions(selector, "field").every((expression) => {
+  const requirements = selectorExpressions(selector, "field").map((expression) => {
     const equals = expression.indexOf("=");
-    if (!expression || equals < 1) {
-      invalidSelector(selector, "field");
-    }
-    const field = expression.slice(0, equals).trim();
-    const expected = expression.slice(equals + 1).trim();
+    const field = expression.slice(0, Math.max(equals, 0)).trim();
     if (!selectableFields.has(field)) {
       invalidSelector(selector, "field");
     }
+    return { field, expected: expression.slice(equals + 1).trim() };
+  });
+  return (resource) => requirements.every(({ field, expected }) => {
     const value = fieldValue(resource, field);
     const actualValue = value === undefined && definition.emptyStringSelectableFields?.includes(field)
       ? ""
@@ -863,6 +868,27 @@ export class ResourceStore {
     ).map((row) => this.toAccessGrant(row));
   }
 
+  listNamespaceAccessGrants(namespace: string, organizationId: number): ResourceAccessGrant[] {
+    return this.database.all<ResourceAccessGrantRow>(
+      `${resourceAccessSelect} WHERE organization_id = ? AND namespace = ?`,
+      organizationId,
+      namespace,
+    ).map((row) => this.toAccessGrant(row));
+  }
+
+  listFolderParents(namespace: string): Map<string, string> {
+    const rows = this.database.all<{ name: string; annotations_json: string }>(
+      "SELECT name, annotations_json FROM grafana_resource WHERE group_name = ? AND resource_name = ? AND namespace = ?",
+      "folder.grafana.app",
+      "folders",
+      namespace,
+    );
+    return new Map(rows.flatMap((row): Array<[string, string]> => {
+      const parent = (JSON.parse(row.annotations_json) as Record<string, string>)["grafana.app/folder"];
+      return parent ? [[row.name, parent]] : [];
+    }));
+  }
+
   replaceAccessGrants(
     definition: ResourceDefinition,
     namespace: string,
@@ -958,6 +984,8 @@ export class ResourceStore {
     }
     const scope = continueScope(definition, namespace, options);
     const startAfter = decodeContinue(options.continue, scope);
+    const matchesLabels = labelSelectorMatcher(options.labelSelector);
+    const matchesFields = fieldSelectorMatcher(options.fieldSelector, definition);
     const snapshot = this.database.transaction(() => ({
       rows: this.database.all<StoredResourceRow>(
         `${rowSelect} WHERE group_name = ? AND resource_name = ? AND namespace = ? ORDER BY name`,
@@ -972,16 +1000,23 @@ export class ResourceStore {
     if (startAfter && startAfter.resourceVersion !== String(snapshot.resourceVersion)) {
       throw new ResourceStoreError(410, "Expired", "The resource list changed while it was being paginated. Restart the list request.");
     }
-    const filtered = snapshot.rows.map((row) => this.toResource(row, definition)).filter((resource) =>
-      (options.includeDeleted || !resource.metadata.deletionTimestamp) &&
-      matchesLabelSelector(resource.metadata.labels, options.labelSelector) &&
-      matchesFieldSelector(resource, options.fieldSelector, definition) &&
-      (options.accessFilter?.(resource) ?? true),
-    );
-    const remaining = startAfter ? filtered.filter((resource) => resource.metadata.name > startAfter.name) : filtered;
-    const limit = options.limit && options.limit > 0 ? options.limit : remaining.length;
-    const items = remaining.slice(0, limit);
-    const next = remaining.length > items.length ? items.at(-1)?.metadata.name : undefined;
+    const limit = options.limit && options.limit > 0 ? options.limit : Number.POSITIVE_INFINITY;
+    const items: ApiResource[] = [];
+    let next: string | undefined;
+    for (const row of snapshot.rows) {
+      if ((startAfter && row.name <= startAfter.name) || (row.deletion_timestamp && !options.includeDeleted)) {
+        continue;
+      }
+      const resource = this.toResource(row, definition);
+      if (!matchesLabels(resource) || !matchesFields(resource) || !(options.accessFilter?.(resource) ?? true)) {
+        continue;
+      }
+      if (items.length === limit) {
+        next = items.at(-1)?.metadata.name;
+        break;
+      }
+      items.push(resource);
+    }
 
     return {
       items,
@@ -1145,7 +1180,7 @@ export class ResourceStore {
     }
     const merged = mergeResourcePatch(existing as unknown as Record<string, unknown>, patch, definition);
     const metadata = requiredRecord(merged.metadata, "metadata");
-    metadata.resourceVersion = existing.metadata.resourceVersion;
+    metadata.resourceVersion ||= existing.metadata.resourceVersion;
     const result = this.replace(definition, namespace, name, { ...merged, metadata });
     return result.resource;
   }
@@ -1254,8 +1289,8 @@ export class ResourceStore {
           name,
         );
       }
-      this.insertRevision(new Date().toISOString());
-      return this.toResource(row, definition);
+      const revision = this.insertRevision(new Date().toISOString());
+      return this.toResource({ ...row, resource_version: revision }, definition);
     });
     this.publishResourceWatchEvent(definition, namespace, "DELETED", resource);
     return resource;
@@ -1329,6 +1364,36 @@ export class ResourceStore {
         data: JSON.parse(row.data_json) as Record<string, unknown>,
       }
       : null;
+  }
+
+  listClassicDashboardSnapshots(namespace: string): Map<string, ClassicDashboardSnapshot> {
+    const rows = this.database.all<ClassicDashboardSnapshotRow>(
+      "SELECT legacy_id, namespace, uid, generation, data_json FROM grafana_classic_dashboard_snapshot WHERE namespace = ?",
+      namespace,
+    );
+    return new Map(rows.map((row) => [row.uid, {
+      id: row.legacy_id,
+      namespace: row.namespace,
+      uid: row.uid,
+      generation: row.generation,
+      data: JSON.parse(row.data_json) as Record<string, unknown>,
+    }]));
+  }
+
+  listClassicDashboardIds(namespace: string): Map<string, number> {
+    const rows = this.database.all<{ uid: string; legacy_id: number }>(
+      "SELECT uid, legacy_id FROM grafana_classic_dashboard_snapshot WHERE namespace = ?",
+      namespace,
+    );
+    return new Map(rows.map((row) => [row.uid, row.legacy_id]));
+  }
+
+  listLegacyFolderIds(namespace: string): Map<string, number> {
+    const rows = this.database.all<{ uid: string; legacy_id: number }>(
+      "SELECT uid, legacy_id FROM grafana_legacy_folder_id WHERE namespace = ?",
+      namespace,
+    );
+    return new Map(rows.map((row) => [row.uid, row.legacy_id]));
   }
 
   findClassicDashboardById(namespace: string, id: number): ClassicDashboardSnapshot | null {
@@ -2186,6 +2251,43 @@ export class ResourceStore {
         11,
         new Date().toISOString(),
       );
+    }
+    const roleGrantMigration = this.database.get<{ version: number }>(
+      "SELECT version FROM grafana_resource_schema_migration WHERE version = ?",
+      12,
+    );
+    if (!roleGrantMigration) {
+      // Grants that are stored at the top of a folder chain used to add to the access of the organization
+      // role, and now they replace it. Store the role access next to them, so that an upgrade locks nobody out.
+      this.database.transaction(() => {
+        const appliedAt = new Date().toISOString();
+        this.database.run(
+          `INSERT INTO grafana_resource_access
+            (organization_id, group_name, resource_name, namespace, name, subject_kind, subject_id,
+             permission, created_at, updated_at)
+          SELECT granted.organization_id, granted.group_name, granted.resource_name, granted.namespace, granted.name,
+            'role', role_default.subject_id, role_default.permission, ?, ?
+          FROM (
+            SELECT DISTINCT organization_id, group_name, resource_name, namespace, name FROM grafana_resource_access
+          ) AS granted
+          LEFT JOIN grafana_resource AS resource
+            ON resource.group_name = granted.group_name AND resource.resource_name = granted.resource_name
+              AND resource.namespace = granted.namespace AND resource.name = granted.name
+          CROSS JOIN (
+            SELECT 'Editor' AS subject_id, 2 AS permission UNION ALL SELECT 'Viewer', 1
+          ) AS role_default
+          WHERE COALESCE(json_extract(resource.annotations_json, '$."grafana.app/folder"'), '') IN ('', 'general')
+          ON CONFLICT (organization_id, group_name, resource_name, namespace, name, subject_kind, subject_id)
+          DO UPDATE SET permission = MAX(permission, excluded.permission)`,
+          appliedAt,
+          appliedAt,
+        );
+        this.database.run(
+          "INSERT INTO grafana_resource_schema_migration (version, applied_at) VALUES (?, ?)",
+          12,
+          appliedAt,
+        );
+      });
     }
   }
 

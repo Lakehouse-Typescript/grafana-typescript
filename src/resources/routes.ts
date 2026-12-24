@@ -5,6 +5,7 @@ import { parse as parseYaml } from "yaml";
 
 import { DEFAULT_PROVISIONING_MAX_FILE_SIZE_BYTES, type GrafanaConfig } from "../config.js";
 import { AuthenticationService, type AuthenticatedIdentity } from "../identity/authentication.js";
+import { UserStoreError } from "../error-definitions.js";
 import type { LegacyQuotaService } from "../identity/quota-service.js";
 import type { ServiceAccountStore } from "../identity/service-account-store.js";
 import type { TeamStore } from "../identity/team-store.js";
@@ -101,7 +102,7 @@ import {
   variableV2Definition,
 } from "./dashboard-kinds.js";
 import { dashboardPreferencesDefinition } from "./dashboard-preferences.js";
-import { getMergedPreferences, preferencesResourceDefinitions } from "./preferences.js";
+import { getMergedPreferences } from "./preferences.js";
 import { snapshotDefinition } from "./snapshots.js";
 import {
   ReceiverIntegrationTestRegistry,
@@ -114,6 +115,7 @@ import {
   type ClassicDashboardLibraryPanel,
 } from "./classic-dashboard.js";
 import type { DataSourceStore } from "../datasources/store.js";
+import { wildcardPath } from "../request-parameters.js";
 import {
   ResourceStore,
   ResourceStoreError,
@@ -132,7 +134,15 @@ import {
   validatePluginStatus,
   type PluginMetadataProvider,
 } from "./plugins.js";
-import { dashboardAccessInfo, effectiveResourcePermission, permissionAllows } from "./permissions.js";
+import { ensureNestingDepth } from "./nesting.js";
+import {
+  createResourcePermissionResolver,
+  dashboardAccessInfo,
+  effectiveResourcePermission,
+  permissionAllows,
+  resourceAccessGrants,
+  type ResourcePermissionResolver,
+} from "./permissions.js";
 import {
   libraryPanelAlphaDefinition,
   libraryPanelDefinition,
@@ -252,6 +262,12 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
+/** Go clients send null for a field that they leave out, so the legacy routes read both the same way. */
+function withoutNullFields(value: unknown): Record<string, unknown> | null {
+  const record = asRecord(value);
+  return record && Object.fromEntries(Object.entries(record).filter(([, entry]) => entry !== null));
+}
+
 function legacySearchValues(query: unknown, name: string): string[] {
   const value = asRecord(query)?.[name];
   const values = Array.isArray(value) ? value : [value];
@@ -268,11 +284,6 @@ function legacySearchInteger(value: string, fallback: number): number {
   }
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : value.startsWith("-") ? Number.MIN_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
-}
-
-function sessionToken(request: FastifyRequest, config: GrafanaConfig): string | undefined {
-  const token = request.cookies?.[config.auth.loginCookieName];
-  return token || undefined;
 }
 
 function unauthorized(reply: FastifyReply, basicAuthEnabled: boolean) {
@@ -392,7 +403,7 @@ function registerApiVersionAlias(
     const suffix = request.url.slice(aliasRoot.length);
     const normalizedSuffix = suffix === "" || suffix.startsWith("?") ? `/${suffix}` : suffix;
     const headers: Record<string, string | string[]> = {};
-    for (const name of ["accept", "authorization", "cookie", "content-type", "if-match", "if-none-match"]) {
+    for (const name of ["accept", "authorization", "cookie", "content-type", "if-match", "if-none-match", "x-grafana-org-id"]) {
       const value = request.headers[name];
       if (typeof value === "string" || Array.isArray(value)) {
         headers[name] = value;
@@ -464,14 +475,12 @@ function registerApiVersionAlias(
     for (const path of options.paths) {
       if (path === "/") {
         app.all(aliasRoot, proxy);
-        app.all(`${aliasRoot}/`, proxy);
       } else {
         app.all(`${aliasRoot}${path}`, proxy);
       }
     }
   } else {
     app.all(aliasRoot, proxy);
-    app.all(`${aliasRoot}/`, proxy);
     app.all(`${aliasRoot}/*`, proxy);
   }
 }
@@ -1058,18 +1067,13 @@ function registerLegacyAlertingSearchRoutes(
             throw new ResourceStoreError(400, "Invalid", "The search request body must be an object");
           }
           validateAlertingCompatibilitySearchQuery(query);
-          const userTeamIds = identity.method !== "service-account"
-            ? new Set(teams?.listTeamsForUser(identity.user.organizationId, identity.user.id).map((team) => team.id) ?? [])
-            : undefined;
+          const permissionFor = createResourcePermissionResolver(store, teams, identity, folderDefinition, request.params.namespace);
           return reply.send(searchResources(
             store,
             definition,
             request.params.namespace,
             query,
-            (resource) => permissionAllows(
-              resourcePermissionLevel(store, teams, identity, definition, request.params.namespace, resource.metadata.name, userTeamIds),
-              "read",
-            ),
+            (resource) => permissionAllows(permissionFor(definition, resource), "read"),
           ));
         } catch (error) {
           return toErrorResponse(reply, error);
@@ -1207,12 +1211,8 @@ async function authorize(
   permission: "read" | "write",
   allowNoneServiceAccount = false,
 ): Promise<AuthenticatedIdentity | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    sessionToken(request, config),
-  );
+  const identity = await authenticateIdentityOnly(request, reply, authentication, config);
   if (!identity) {
-    unauthorized(reply, config.auth.basicAuthEnabled);
     return null;
   }
 
@@ -1243,15 +1243,16 @@ async function authenticateIdentityOnly(
   authentication: AuthenticationService,
   config: GrafanaConfig,
 ): Promise<AuthenticatedIdentity | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    sessionToken(request, config),
-  );
-  if (!identity) {
-    unauthorized(reply, config.auth.basicAuthEnabled);
+  try {
+    const identity = await authentication.authenticateRequest(request);
+    if (!identity) {
+      unauthorized(reply, config.auth.basicAuthEnabled);
+    }
+    return identity;
+  } catch (error) {
+    toErrorResponse(reply, error);
     return null;
   }
-  return identity;
 }
 
 async function authorizeLegacyDashboard(
@@ -1262,12 +1263,8 @@ async function authorizeLegacyDashboard(
   config: GrafanaConfig,
   _permission: "read" | "write",
 ): Promise<AuthenticatedIdentity | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    sessionToken(request, config),
-  );
+  const identity = await authenticateIdentityOnly(request, reply, authentication, config);
   if (!identity) {
-    unauthorized(reply, config.auth.basicAuthEnabled);
     return null;
   }
   if (!users.hasOrganization(identity.user.organizationId)) {
@@ -1285,8 +1282,13 @@ function isFolderOrDashboard(definition: ResourceDefinition): boolean {
   return definition === folderDefinition || definition === dashboardDefinition;
 }
 
+function isLibraryPanelDefinition(definition: ResourceDefinition): boolean {
+  return definition === libraryPanelDefinition || definition === libraryPanelAlphaDefinition;
+}
+
 function isFolderPermissionScoped(definition: ResourceDefinition): boolean {
-  return isFolderOrDashboard(definition) || isNotebookDefinition(definition) || isVariableDefinition(definition) || definition.folderScoped === true;
+  return isFolderOrDashboard(definition) || isNotebookDefinition(definition) || isVariableDefinition(definition) ||
+    isLibraryPanelDefinition(definition) || definition.folderScoped === true;
 }
 
 function resourcePermissionLevel(
@@ -1296,10 +1298,9 @@ function resourcePermissionLevel(
   definition: ResourceDefinition,
   namespace: string,
   name: string,
-  userTeamIds?: ReadonlySet<number>,
   folderUids?: readonly string[],
 ): number {
-  return effectiveResourcePermission(store, teams, identity, definition, folderDefinition, namespace, name, userTeamIds, folderUids);
+  return effectiveResourcePermission(store, teams, identity, definition, folderDefinition, namespace, name, undefined, folderUids);
 }
 
 export function authorizeProvisioningFileResource(
@@ -1312,9 +1313,44 @@ export function authorizeProvisioningFileResource(
   action: "read" | "write",
   folderUids?: readonly string[],
 ): void {
-  if (!permissionAllows(resourcePermissionLevel(store, teams, identity, definition, namespace, name, undefined, folderUids), action)) {
+  // The file path decides where the resource will be, and the stored resource can still be somewhere else.
+  const replacesStoredResource = action === "write" && isFolderPermissionScoped(definition) &&
+    store.get(definition, namespace, name) !== null;
+  const storedAnnotation = isAnnotationDefinition(definition) ? store.get(definition, namespace, name) : null;
+  if (
+    !permissionAllows(resourcePermissionLevel(store, teams, identity, definition, namespace, name, folderUids), action) ||
+    (replacesStoredResource &&
+      !permissionAllows(resourcePermissionLevel(store, teams, identity, definition, namespace, name), action)) ||
+    (action === "write" && isPluginDefinition(definition) &&
+      !identity.user.serverAdmin && identity.user.organizationRole !== "Admin") ||
+    (storedAnnotation &&
+      !canAccessAnnotationScope(store, teams, identity, namespace, annotationDashboardUid(storedAnnotation), action))
+  ) {
     throw new ResourceStoreError(403, "Forbidden", `${definition.kind} ${name} is not accessible`, { name });
   }
+}
+
+function annotationDashboardUid(resource: ApiResource): string {
+  return typeof resource.spec.dashboardUID === "string" ? resource.spec.dashboardUID : "";
+}
+
+/** Annotations share a few dashboards, so the filter resolves the access to each dashboard once. */
+function annotationReadFilter(
+  store: ResourceStore,
+  teams: TeamStore | undefined,
+  identity: AuthenticatedIdentity,
+  namespace: string,
+): (resource: ApiResource) => boolean {
+  const readable = new Map<string, boolean>();
+  return (resource) => {
+    const dashboardUid = annotationDashboardUid(resource);
+    let allowed = readable.get(dashboardUid);
+    if (allowed === undefined) {
+      allowed = canAccessAnnotationScope(store, teams, identity, namespace, dashboardUid, "read");
+      readable.set(dashboardUid, allowed);
+    }
+    return allowed;
+  };
 }
 
 function ensureResourcePermission(
@@ -1328,6 +1364,15 @@ function ensureResourcePermission(
   action: "read" | "write" | "admin",
 ): boolean {
   if (permissionAllows(resourcePermissionLevel(store, teams, identity, definition, namespace, name), action)) {
+    return true;
+  }
+  forbidden(reply);
+  return false;
+}
+
+/** The top level has no folder whose grants could allow a write, so the organization role decides. */
+function ensureRootWrite(reply: FastifyReply, identity: AuthenticatedIdentity): boolean {
+  if (identity.user.serverAdmin || identity.user.organizationRole === "Admin" || identity.user.organizationRole === "Editor") {
     return true;
   }
   forbidden(reply);
@@ -1355,7 +1400,10 @@ function ensureParentFolderWrite(
   if (newParentUid === existingParentUid) {
     return true;
   }
-  return !newParentUid || ensureResourcePermission(
+  if (!newParentUid) {
+    return ensureRootWrite(reply, identity);
+  }
+  return ensureResourcePermission(
     reply,
     store,
     teams,
@@ -1435,21 +1483,14 @@ function withDashboardAccessInfo(
   identity: AuthenticatedIdentity,
   resource: ApiResource,
   namespace: string,
-  userTeamIds?: ReadonlySet<number>,
+  permissionFor?: ResourcePermissionResolver,
 ): Record<string, unknown> {
   if (resource.kind !== dashboardDefinition.kind || resource.apiVersion !== `${dashboardDefinition.group}/${dashboardDefinition.version}`) {
     return resource as unknown as Record<string, unknown>;
   }
   const title = typeof resource.spec.title === "string" ? resource.spec.title : resource.metadata.name;
-  const permissionLevel = resourcePermissionLevel(
-    store,
-    teams,
-    identity,
-    dashboardDefinition,
-    namespace,
-    resource.metadata.name,
-    userTeamIds,
-  );
+  const permissionLevel = permissionFor?.(dashboardDefinition, resource) ??
+    resourcePermissionLevel(store, teams, identity, dashboardDefinition, namespace, resource.metadata.name);
   return {
     ...resource,
     access: dashboardAccessInfo(permissionLevel, title, resource.metadata.name),
@@ -1603,10 +1644,20 @@ function legacyPermissionRows(
 ): Record<string, unknown>[] {
   const isFolder = definition === folderDefinition;
   const title = typeof resource.spec.title === "string" ? resource.spec.title : resource.metadata.name;
-  const folderUid = isFolder ? resource.metadata.annotations["grafana.app/folder"] ?? "" : resource.metadata.annotations["grafana.app/folder"] ?? "";
+  const folderUid = resource.metadata.annotations["grafana.app/folder"] ?? "";
   const url = isFolder ? `/dashboards/f/${resource.metadata.name}` : `/d/${resource.metadata.name}/${dashboardSlug(title)}`;
   const dashboardId = isFolder ? undefined : store.getClassicDashboardSnapshot(namespace, resource.metadata.name)?.id;
-  return store.listAccessGrants(definition, namespace, resource.metadata.name, organizationId).map((grant) => {
+  const { own, inherited, roleDefaultsApply } = resourceAccessGrants(store, definition, folderDefinition, resource, organizationId);
+  const timestamps = { createdAt: resource.metadata.creationTimestamp, updatedAt: resource.metadata.creationTimestamp };
+  const roleDefaults = [
+    { subjectKind: "role", subjectId: "Editor", permission: 2, ...timestamps },
+    { subjectKind: "role", subjectId: "Viewer", permission: 1, ...timestamps },
+  ] as const;
+  return [
+    ...own.map((grant) => ({ grant, isInherited: false })),
+    ...inherited.map((grant) => ({ grant, isInherited: true })),
+    ...(roleDefaultsApply ? roleDefaults : []).map((grant) => ({ grant, isInherited: folderUid !== "" && folderUid !== "general" })),
+  ].map(({ grant, isInherited }) => {
     const row: Record<string, unknown> = {
       ...(dashboardId ? { dashboardId } : {}),
       ...(folderUid ? { folderUid } : {}),
@@ -1629,7 +1680,7 @@ function legacyPermissionRows(
       slug: isFolder ? "" : dashboardSlug(title),
       isFolder,
       url,
-      inherited: false,
+      inherited: isInherited,
     };
     if (grant.subjectKind === "role") {
       row.role = grant.subjectId;
@@ -2032,6 +2083,27 @@ function legacyDashboardResponse(
   };
 }
 
+/** The legacy save request only knows the folder and the message, so an update keeps all other metadata. */
+function legacyDashboardMetadata(
+  existing: ApiResource | null,
+  identifier: { name: string } | { generateName: string },
+  folderUid: string,
+  message: unknown,
+): Record<string, unknown> {
+  const annotations = { ...existing?.metadata.annotations };
+  delete annotations["grafana.app/folder"];
+  delete annotations["grafana.app/message"];
+  if (folderUid) annotations["grafana.app/folder"] = folderUid;
+  if (typeof message === "string" && message) annotations["grafana.app/message"] = message;
+  return {
+    ...identifier,
+    annotations,
+    labels: { ...existing?.metadata.labels },
+    ...(existing?.metadata.ownerReferences ? { ownerReferences: existing.metadata.ownerReferences } : {}),
+    ...(existing ? { resourceVersion: existing.metadata.resourceVersion } : {}),
+  };
+}
+
 function legacyDashboardSaveResponse(resource: ApiResource, folderUid: string, id = 0): Record<string, unknown> {
   const title = typeof resource.spec.title === "string" ? resource.spec.title : resource.metadata.name;
   const slug = dashboardSlug(title);
@@ -2047,7 +2119,7 @@ function legacyDashboardSaveResponse(resource: ApiResource, folderUid: string, i
 }
 
 function toErrorResponse(reply: FastifyReply, error: unknown) {
-  if (error instanceof ResourceStoreError) {
+  if (error instanceof ResourceStoreError || error instanceof UserStoreError) {
     return reply.code(error.statusCode).send({
       kind: "Status",
       apiVersion: "v1",
@@ -2758,6 +2830,11 @@ export function validateResourceBody(
   }
 }
 
+/**
+ * Finds the kind of a repository file. Records that belong to one user or that the server manages
+ * itself (stars, user storage, preferences, short URLs, snapshots, provisioning objects) are left
+ * out, because anyone who can write to a repository could forge them.
+ */
 export function resolveProvisioningFileResourceDefinition(
   apiVersion: string,
   kind: string,
@@ -2785,18 +2862,10 @@ export function resolveProvisioningFileResourceDefinition(
     receiver,
     ...annotationResourceDefinitions,
     ...playlistResourceDefinitions,
-    shortURLDefinition,
-    userStorageDefinition,
     correlationDefinition,
     ...logsDrilldownResourceDefinitions,
     investigationDefinition,
     investigationIndexDefinition,
-    ...provisioningResourceDefinitions,
-    historianDummyDefinition,
-    starsDefinition,
-    dashboardPreferencesDefinition,
-    snapshotDefinition,
-    ...preferencesResourceDefinitions,
   ];
   return definitions.find((definition) =>
     `${definition.group}/${definition.version}` === apiVersion && definition.kind === kind,
@@ -3039,9 +3108,7 @@ function registerCollectionRoutes(
     const scopedStarsList = isStarsDefinition(definition) && !isStarsAdministrator(identity);
     try {
       const limit = parseLimit(request.query.limit);
-      const userTeamIds = isFolderPermissionScoped(definition) && identity.method !== "service-account"
-        ? new Set(teams?.listTeamsForUser(identity.user.organizationId, identity.user.id).map((team) => team.id) ?? [])
-        : undefined;
+      const permissionFor = createResourcePermissionResolver(store, teams, identity, folderDefinition, request.params.namespace);
       if (scopedStarsList && request.query.continue) {
         throw new ResourceStoreError(400, "BadRequest", "continue token not supported");
       }
@@ -3054,24 +3121,14 @@ function registerCollectionRoutes(
         ...(!scopedStarsList && request.query.labelSelector !== undefined ? { labelSelector: request.query.labelSelector } : {}),
         ...(request.query.fieldSelector !== undefined ? { fieldSelector: request.query.fieldSelector } : {}),
         ...(isFolderPermissionScoped(definition) ? {
-          accessFilter: (resource) => permissionAllows(
-            resourcePermissionLevel(store, teams, identity, definition, request.params.namespace, resource.metadata.name, userTeamIds),
-            "read",
-          ),
+          accessFilter: (resource) => permissionAllows(permissionFor(definition, resource), "read"),
           accessScope: `${identity.user.organizationId}:${identity.method}:${identity.user.id}`,
         } : {}),
       });
       const items = isStarsDefinition(definition) && scopedStarsList
         ? page.items.filter((resource) => resource.metadata.name === userStarsName(identity.user.uid)).slice(0, limit || undefined)
         : isAnnotationDefinition(definition)
-          ? page.items.filter((resource) => canAccessAnnotationScope(
-          store,
-          teams,
-          identity,
-          request.params.namespace,
-          typeof resource.spec.dashboardUID === "string" ? resource.spec.dashboardUID : "",
-          "read",
-          ))
+          ? page.items.filter(annotationReadFilter(store, teams, identity, request.params.namespace))
           : page.items;
       return reply.send({
         kind: `${definition.kind}List`,
@@ -3086,7 +3143,7 @@ function registerCollectionRoutes(
           identity,
           resource,
           request.params.namespace,
-          userTeamIds,
+          permissionFor,
         )),
       });
     } catch (error) {
@@ -3118,28 +3175,16 @@ function registerCollectionRoutes(
         if (!body) {
           throw new ResourceStoreError(400, "Invalid", "The search request body must be an object");
         }
-        const userTeamIds = isFolderPermissionScoped(definition) && identity.method !== "service-account"
-          ? new Set(teams?.listTeamsForUser(identity.user.organizationId, identity.user.id).map((team) => team.id) ?? [])
-          : undefined;
+        const permissionFor = createResourcePermissionResolver(store, teams, identity, folderDefinition, request.params.namespace);
         return reply.send(searchResources(
           store,
           definition,
           request.params.namespace,
           body,
           isAnnotationDefinition(definition)
-            ? (resource) => canAccessAnnotationScope(
-              store,
-              teams,
-              identity,
-              request.params.namespace,
-              typeof resource.spec.dashboardUID === "string" ? resource.spec.dashboardUID : "",
-              "read",
-            )
+            ? annotationReadFilter(store, teams, identity, request.params.namespace)
             : isFolderPermissionScoped(definition)
-              ? (resource) => permissionAllows(
-                resourcePermissionLevel(store, teams, identity, definition, request.params.namespace, resource.metadata.name, userTeamIds),
-                "read",
-              )
+              ? (resource) => permissionAllows(permissionFor(definition, resource), "read")
               : undefined,
         ));
       } catch (error) {
@@ -3191,7 +3236,11 @@ function registerCollectionRoutes(
         const remaining = store.list(definition, request.params.namespace, options).items
           .filter((resource) => !afterName || resource.metadata.name > afterName);
         const selected = limit && limit > 0 ? remaining.slice(0, limit) : remaining;
+        const permissionFor = createResourcePermissionResolver(store, teams, identity, folderDefinition, request.params.namespace);
         for (const resource of selected) {
+          if (isFolderPermissionScoped(definition) && !permissionAllows(permissionFor(definition, resource), "write")) {
+            return forbidden(reply);
+          }
           ensureAlertingRuleCanBeDeleted(store, request.params.namespace, definition, resource.metadata.name);
           if (isAnnotationDefinition(definition) && !canAccessAnnotationScope(
             store,
@@ -3310,8 +3359,8 @@ function registerCollectionRoutes(
           )) {
             return reply;
           }
-        } else if (!identity.user.serverAdmin && identity.user.organizationRole === "Viewer") {
-          return forbidden(reply);
+        } else if (!ensureRootWrite(reply, identity)) {
+          return reply;
         }
       }
       stampLibraryPanelActor(body, definition, identity);
@@ -3634,14 +3683,11 @@ function registerNamedRoutes(
         spec: { resource: [] },
       };
       const candidate = mergeResourcePatch(base as unknown as Record<string, unknown>, body, definition);
-      if ((definition === libraryPanelDefinition || definition === libraryPanelAlphaDefinition) && existing) {
+      if (existing) {
         stampLibraryPanelActor(candidate, definition, identity, existing);
-        const metadata = asRecord(candidate.metadata);
-        if (metadata) metadata.resourceVersion = existing.metadata.resourceVersion;
-      } else if (isAnnotationDefinition(definition) && existing) {
         stampAnnotationActor(candidate, definition, identity, existing);
-        const metadata = asRecord(candidate.metadata);
-        if (metadata) metadata.resourceVersion = existing.metadata.resourceVersion;
+        const candidateMetadata = asRecord(candidate.metadata);
+        if (candidateMetadata) candidateMetadata.resourceVersion ||= existing.metadata.resourceVersion;
       }
       if (isFolderPermissionScoped(definition) && !ensureParentFolderWrite(
         reply,
@@ -3827,6 +3873,11 @@ function registerNamedRoutes(
           name: request.params.name,
         }));
       }
+      if (isFolderPermissionScoped(definition) && !ensureResourcePermission(
+        reply, store, teams, identity, definition, request.params.namespace, resource.metadata.name, "read",
+      )) {
+        return reply;
+      }
       if (isAnnotationDefinition(definition) && !canAccessAnnotationScope(
         store,
         teams,
@@ -3865,6 +3916,11 @@ function registerNamedRoutes(
       }
       if (isShortURLDefinition(definition) && !isShortURLAdministrator(identity)) {
         return forbidden(reply);
+      }
+      if (isFolderPermissionScoped(definition) && !ensureResourcePermission(
+        reply, store, teams, identity, definition, request.params.namespace, request.params.name ?? "", "write",
+      )) {
+        return reply;
       }
       try {
         const body = asRecord(request.body);
@@ -3938,6 +3994,11 @@ function registerNamedRoutes(
       }
       if (isShortURLDefinition(definition) && !isShortURLAdministrator(identity)) {
         return forbidden(reply);
+      }
+      if (isFolderPermissionScoped(definition) && !ensureResourcePermission(
+        reply, store, teams, identity, definition, request.params.namespace, request.params.name ?? "", "write",
+      )) {
+        return reply;
       }
       try {
         const body = asRecord(request.body);
@@ -4076,7 +4137,6 @@ function registerStarsCustomRoutes(
     ],
   });
   app.get(discoveryPath, discovery);
-  app.get(`${discoveryPath}/`, discovery);
 
   app.get("/api/user/stars", async (request, reply) => {
     const identity = await authenticateIdentityOnly(request, reply, authentication, config);
@@ -4540,6 +4600,7 @@ export function registerProvisioningActionRoutes(
             if (!provider) {
               throw new ResourceStoreError(503, "ServiceUnavailable", "Provisioning repository actions are not configured");
             }
+            ensureNestingDepth(request.body);
             if (
               "bodySchema" in operation &&
               operation.bodySchema &&
@@ -4561,7 +4622,7 @@ export function registerProvisioningActionRoutes(
               }
             }
             if ("wildcardParam" in operation && operation.wildcardParam && typeof rawParams["*"] === "string") {
-              params[operation.wildcardParam] = rawParams["*"];
+              params[operation.wildcardParam] = wildcardPath(request);
             }
             const requestUrl = new URL(request.raw.url ?? request.url, "http://grafana.local");
             const result = await provider.execute({
@@ -4637,25 +4698,30 @@ export async function registerResourceRoutes(
     playlistDefinition,
     variableV2Definition,
   ];
-  app.setErrorHandler((error, _request, reply) => {
-    if (error instanceof ResourceStoreError) {
+  app.setErrorHandler((error, request, reply) => {
+    if (error instanceof ResourceStoreError || error instanceof UserStoreError) {
       return toErrorResponse(reply, error);
     }
     const rawStatusCode = error && typeof error === "object" && "statusCode" in error && typeof error.statusCode === "number"
       ? error.statusCode
       : 500;
-    const statusCode = rawStatusCode >= 400 && rawStatusCode <= 599 ? rawStatusCode : 500;
-    const message = error instanceof Error ? error.message : "The resource request could not be completed";
+    const isClientError = rawStatusCode >= 400 && rawStatusCode < 500;
+    if (!isClientError) {
+      // The message can contain SQL or file paths, so it goes to the log and not to the client.
+      request.log.error({ err: error }, "Resource request failed");
+    }
+    const statusCode = isClientError ? rawStatusCode : 500;
     return reply.code(statusCode).send({
       kind: "Status",
       apiVersion: "v1",
       metadata: {},
       status: "Failure",
-      reason: statusCode === 500 ? "InternalError" : "BadRequest",
+      reason: isClientError ? "BadRequest" : "InternalError",
       code: statusCode,
-      message: statusCode === 500 ? "The resource request could not be completed" : message,
+      message: isClientError && error instanceof Error ? error.message : "The resource request could not be completed",
     });
   });
+  app.addHook("preHandler", async (request) => ensureNestingDepth(request.body));
   registerCollectionRoutes(app, folderDefinition, store, authentication, users, config, teamStore);
   registerNamedRoutes(app, folderDefinition, store, authentication, users, config, teamStore);
   registerCollectionRoutes(app, advisorCheckDefinition, store, authentication, users, config, teamStore, advisorCheckProvider);
@@ -4683,6 +4749,7 @@ export async function registerResourceRoutes(
     authentication,
     users,
     config,
+    teamStore,
   );
   const listLegacyFolders = async (
     request: FastifyRequest<{ Querystring: LegacyFolderQuery }>,
@@ -4716,20 +4783,19 @@ export async function registerResourceRoutes(
       if (!Number.isSafeInteger(offset)) {
         throw new ResourceStoreError(400, "BadRequest", "page and limit exceed the supported range");
       }
+      const permissionFor = createResourcePermissionResolver(store, teamStore, identity, folderDefinition, namespace);
       const items = store.list(folderDefinition, namespace).items
         .filter((folder) => (folder.metadata.annotations["grafana.app/folder"] || "") === parentUid)
-        .filter((folder) => permissionAllows(
-          resourcePermissionLevel(store, teamStore, identity, folderDefinition, namespace, folder.metadata.name),
-          permission,
-        ))
+        .filter((folder) => permissionAllows(permissionFor(folderDefinition, folder), permission))
         .sort((left, right) => {
           const leftTitle = typeof left.spec.title === "string" ? left.spec.title : left.metadata.name;
           const rightTitle = typeof right.spec.title === "string" ? right.spec.title : right.metadata.name;
           return leftTitle.localeCompare(rightTitle) || left.metadata.name.localeCompare(right.metadata.name);
         })
         .slice(offset, offset + limit);
+      const legacyIds = store.listLegacyFolderIds(namespace);
       return reply.send(items.map((folder) => ({
-        id: store.getLegacyFolderId(namespace, folder.metadata.name),
+        id: legacyIds.get(folder.metadata.name) ?? store.getLegacyFolderId(namespace, folder.metadata.name),
         uid: folder.metadata.name,
         title: typeof folder.spec.title === "string" ? folder.spec.title : folder.metadata.name,
         ...(folder.metadata.annotations["grafana.app/folder"]
@@ -4741,23 +4807,7 @@ export async function registerResourceRoutes(
     }
   };
   app.get<{ Querystring: LegacyFolderQuery }>("/api/folders", listLegacyFolders);
-  app.get<{ Querystring: LegacyFolderQuery }>("/api/folders/", listLegacyFolders);
   app.get<{ Params: LegacyFolderParams }>("/api/folders/:uid", async (request, reply) => {
-    const identity = await authorizeLegacyDashboard(request, reply, authentication, users, config, "read");
-    if (!identity) {
-      return reply;
-    }
-    const namespace = resourceNamespace(identity.user.organizationId);
-    const folder = folderResourceOrGeneral(store, namespace, request.params.uid);
-    if (!folder) {
-      return toErrorResponse(reply, new ResourceStoreError(404, "NotFound", "Folder not found", { uid: request.params.uid }));
-    }
-    if (!ensureResourcePermission(reply, store, teamStore, identity, folderDefinition, namespace, folder.metadata.name, "read")) {
-      return reply;
-    }
-    return reply.send(legacyFolderResponse(store, teamStore, identity, namespace, folder, true));
-  });
-  app.get<{ Params: LegacyFolderParams }>("/api/folders/:uid/", async (request, reply) => {
     const identity = await authorizeLegacyDashboard(request, reply, authentication, users, config, "read");
     if (!identity) {
       return reply;
@@ -4799,7 +4849,7 @@ export async function registerResourceRoutes(
     }
     const namespace = resourceNamespace(identity.user.organizationId);
     try {
-      const body = asRecord(request.body);
+      const body = withoutNullFields(request.body);
       if (!body || typeof body.title !== "string" || !body.title.trim()) {
         throw new ResourceStoreError(400, "Invalid", "title is required", { field: "title" });
       }
@@ -4856,7 +4906,7 @@ export async function registerResourceRoutes(
       return reply;
     }
     try {
-      const body = asRecord(request.body);
+      const body = withoutNullFields(request.body);
       if (!body) {
         throw new ResourceStoreError(400, "Invalid", "The folder update body must be an object");
       }
@@ -4930,7 +4980,6 @@ export async function registerResourceRoutes(
     }
   };
   app.delete<{ Params: LegacyFolderParams; Querystring: LegacyFolderDeleteQuery }>("/api/folders/:uid", deleteLegacyFolder);
-  app.delete<{ Params: LegacyFolderParams; Querystring: LegacyFolderDeleteQuery }>("/api/folders/:uid/", deleteLegacyFolder);
   app.post<{ Params: LegacyFolderParams; Body: unknown }>("/api/folders/:uid/move", async (request, reply) => {
     const identity = await authorizeLegacyDashboard(request, reply, authentication, users, config, "write");
     if (!identity) {
@@ -4946,10 +4995,12 @@ export async function registerResourceRoutes(
     }
     try {
       const body = asRecord(request.body);
-      if (!body || typeof body.parentUid !== "string") {
+      // Grafana reads JSON keys without regard to case, and its own frontend sends `parentUID`.
+      const requestedParent = body?.parentUid === undefined ? body?.parentUID : body.parentUid;
+      if (requestedParent !== null && typeof requestedParent !== "string") {
         throw new ResourceStoreError(400, "Invalid", "parentUid is required", { field: "parentUid" });
       }
-      const parentUid = body.parentUid === "general" ? "" : body.parentUid;
+      const parentUid = !requestedParent || requestedParent === "general" ? "" : requestedParent;
       const permissionTarget = parentUid || "general";
       if (!ensureResourcePermission(reply, store, teamStore, identity, folderDefinition, namespace, permissionTarget, "write")) {
         return reply;
@@ -4987,11 +5038,9 @@ export async function registerResourceRoutes(
     }
     const namespace = resourceNamespace(identity.user.organizationId);
     const tagCounts = new Map<string, number>();
+    const permissionFor = createResourcePermissionResolver(store, teamStore, identity, folderDefinition, namespace);
     for (const dashboard of store.list(dashboardDefinition, namespace).items) {
-      if (!permissionAllows(
-        resourcePermissionLevel(store, teamStore, identity, dashboardDefinition, namespace, dashboard.metadata.name),
-        "read",
-      )) {
+      if (!permissionAllows(permissionFor(dashboardDefinition, dashboard), "read")) {
         continue;
       }
       const tags = Array.isArray(dashboard.spec.tags)
@@ -5201,35 +5250,24 @@ export async function registerResourceRoutes(
       }),
     ]);
     const hasFolderFilter = folderUIDs.length > 0 || folderIds.length > 0;
-    const dashboardUIDFilter = new Set(dashboardUIDs);
-    const dashboardIDFilter = new Set(dashboardIds);
+    const dashboardUIDFilter = new Set(dashboardUIDs.length > 0
+      ? dashboardUIDs
+      : dashboardIds.map((id) => store.findClassicDashboardById(namespace, id)?.uid));
+    const permissionFor = createResourcePermissionResolver(store, teamStore, identity, folderDefinition, namespace);
     const hasDashboardOnlyFilters = starredOnly || tags.length > 0 || dashboardIds.length > 0 || dashboardUIDs.length > 0 || hasFolderFilter;
     const folders = isDashboardType || hasDashboardOnlyFilters
       ? []
       : store.list(folderDefinition, namespace).items
-      .filter((folder) => permissionAllows(
-        resourcePermissionLevel(store, teamStore, identity, folderDefinition, namespace, folder.metadata.name),
-        permission,
-      ))
+      .filter((folder) => permissionAllows(permissionFor(folderDefinition, folder), permission))
       .filter((folder) => !titleQuery || String(folder.spec.title ?? folder.metadata.name).toLocaleLowerCase().includes(titleQuery));
     const dashboards = isFolderType
       ? []
       : store.list(dashboardDefinition, namespace, { includeDeleted: deleted }).items
       .filter((dashboard) => Boolean(dashboard.metadata.deletionTimestamp) === deleted)
-      .filter((dashboard) => permissionAllows(
-        resourcePermissionLevel(store, teamStore, identity, dashboardDefinition, namespace, dashboard.metadata.name),
-        permission,
-      ))
+      .filter((dashboard) => permissionAllows(permissionFor(dashboardDefinition, dashboard), permission))
       .filter((dashboard) => !titleQuery || String(dashboard.spec.title ?? dashboard.metadata.name).toLocaleLowerCase().includes(titleQuery))
       .filter((dashboard) => tags.every((tag) => Array.isArray(dashboard.spec.tags) && dashboard.spec.tags.includes(tag)))
       .filter((dashboard) => dashboardUIDFilter.size === 0 || dashboardUIDFilter.has(dashboard.metadata.name))
-      .filter((dashboard) => {
-        if (dashboardIDFilter.size === 0) {
-          return true;
-        }
-        const id = store.getClassicDashboardSnapshot(namespace, dashboard.metadata.name)?.id;
-        return id !== undefined && dashboardIDFilter.has(id);
-      })
       .filter((dashboard) => {
         if (!hasFolderFilter) {
           return true;
@@ -5239,60 +5277,16 @@ export async function registerResourceRoutes(
       })
       .filter((dashboard) => !starredOnly || starredUIDs.has(dashboard.metadata.name));
 
-    const hits: Array<Record<string, unknown> & { title: string; type: string; uid: string }> = [];
-    for (const folder of folders) {
-      const title = typeof folder.spec.title === "string" ? folder.spec.title : folder.metadata.name;
-      const slug = dashboardSlug(title);
-      hits.push({
-        id: store.getLegacyFolderId(namespace, folder.metadata.name),
-        uid: folder.metadata.name,
-        orgId: identity.user.organizationId,
-        title,
-        uri: `db/${slug}`,
-        url: `/dashboards/f/${folder.metadata.name}/${slug}`,
-        slug,
-        type: "dash-folder",
-        tags: [],
-        isStarred: false,
-        sortMeta: 0,
-        isDeleted: false,
-      });
-    }
-    for (const dashboard of dashboards) {
-      const title = typeof dashboard.spec.title === "string" ? dashboard.spec.title : dashboard.metadata.name;
-      const slug = dashboardSlug(title);
-      const folderUID = dashboard.metadata.annotations["grafana.app/folder"] ?? "";
-      const folder = folderUID ? store.get(folderDefinition, namespace, folderUID) : null;
-      const folderTitle = typeof folder?.spec.title === "string" ? folder.spec.title : "General";
-      const legacyId = store.getClassicDashboardSnapshot(namespace, dashboard.metadata.name)?.id ?? 0;
-      const hit: Record<string, unknown> & { title: string; type: string; uid: string } = {
-        id: legacyId,
-        uid: dashboard.metadata.name,
-        orgId: identity.user.organizationId,
-        title,
-        uri: `db/${slug}`,
-        url: `/d/${dashboard.metadata.name}/${slug}`,
-        slug,
-        type: "dash-db",
-        tags: Array.isArray(dashboard.spec.tags)
-          ? [...new Set(dashboard.spec.tags.filter((tag): tag is string => typeof tag === "string"))].sort()
-          : [],
-        isStarred: starredUIDs.has(dashboard.metadata.name),
-        sortMeta: 0,
-        isDeleted: Boolean(dashboard.metadata.deletionTimestamp),
-      };
-      if (typeof dashboard.spec.description === "string" && dashboard.spec.description) {
-        hit.description = dashboard.spec.description;
-      }
-      if (folderUID) {
-        hit.folderId = store.getLegacyFolderId(namespace, folderUID);
-        hit.folderUid = folderUID;
-        hit.folderTitle = folderTitle;
-        hit.folderUrl = `/dashboards/f/${folderUID}/${dashboardSlug(folderTitle)}`;
-      }
-      hits.push(hit);
-    }
-    hits.sort((left, right) => {
+    const matches = [
+      ...folders.map((resource) => ({ type: "dash-folder", resource })),
+      ...dashboards.map((resource) => ({ type: "dash-db", resource })),
+    ].map(({ type: hitType, resource }) => ({
+      type: hitType,
+      resource,
+      uid: resource.metadata.name,
+      title: typeof resource.spec.title === "string" ? resource.spec.title : resource.metadata.name,
+    }));
+    matches.sort((left, right) => {
       if (!sort && left.type !== right.type) {
         return left.type === "dash-folder" ? -1 : 1;
       }
@@ -5308,10 +5302,52 @@ export async function registerResourceRoutes(
       return left.uid.localeCompare(right.uid);
     });
     const offset = (page - 1) * limit;
-    return reply.send(hits.slice(offset, offset + limit));
+    const folderIDs = store.listLegacyFolderIds(namespace);
+    const legacyFolderId = (uid: string) => {
+      const id = folderIDs.get(uid) ?? store.getLegacyFolderId(namespace, uid);
+      folderIDs.set(uid, id);
+      return id;
+    };
+    const dashboardIDs = store.listClassicDashboardIds(namespace);
+    const folderTitles = new Map(store.list(folderDefinition, namespace).items.map((folder) => [folder.metadata.name, folder.spec.title]));
+    return reply.send(matches.slice(offset, offset + limit).map(({ type: hitType, resource, uid, title }) => {
+      const slug = dashboardSlug(title);
+      const common = { uid, orgId: identity.user.organizationId, title, uri: `db/${slug}`, slug, type: hitType, sortMeta: 0 };
+      if (hitType === "dash-folder") {
+        return {
+          ...common,
+          id: legacyFolderId(uid),
+          url: `/dashboards/f/${uid}/${slug}`,
+          tags: [],
+          isStarred: false,
+          isDeleted: false,
+        };
+      }
+      const folderUID = resource.metadata.annotations["grafana.app/folder"] ?? "";
+      const storedFolderTitle = folderTitles.get(folderUID);
+      const folderTitle = typeof storedFolderTitle === "string" ? storedFolderTitle : "General";
+      return {
+        ...common,
+        id: dashboardIDs.get(uid) ?? 0,
+        url: `/d/${uid}/${slug}`,
+        tags: Array.isArray(resource.spec.tags)
+          ? [...new Set(resource.spec.tags.filter((tag): tag is string => typeof tag === "string"))].sort()
+          : [],
+        isStarred: starredUIDs.has(uid),
+        isDeleted: Boolean(resource.metadata.deletionTimestamp),
+        ...(typeof resource.spec.description === "string" && resource.spec.description
+          ? { description: resource.spec.description }
+          : {}),
+        ...(folderUID ? {
+          folderId: legacyFolderId(folderUID),
+          folderUid: folderUID,
+          folderTitle,
+          folderUrl: `/dashboards/f/${folderUID}/${dashboardSlug(folderTitle)}`,
+        } : {}),
+      };
+    }));
   };
   app.get("/api/search", searchLegacyDashboards);
-  app.get("/api/search/", searchLegacyDashboards);
   app.get<{ Params: LegacyDashboardParams }>("/api/dashboards/uid/:uid", async (request, reply) => {
     const identity = await authorizeLegacyDashboard(request, reply, authentication, users, config, "read");
     if (!identity) {
@@ -5593,9 +5629,7 @@ export async function registerResourceRoutes(
       }
     };
     app.get(path, getPermissions);
-    app.get(`${path}/`, getPermissions);
     app.post(path, updatePermissions);
-    app.post(`${path}/`, updatePermissions);
   }
 
   app.post<{ Body: LegacyDashboardSaveBody }>("/api/dashboards/db", async (request, reply) => {
@@ -5604,12 +5638,12 @@ export async function registerResourceRoutes(
       return reply;
     }
     try {
-      const body = asRecord(request.body);
+      const body = withoutNullFields(request.body);
       const dashboard = asRecord(body?.dashboard);
       if (!body || !dashboard) {
         throw new ResourceStoreError(400, "Invalid", "dashboard must be an object");
       }
-      if (dashboard.kind !== undefined && dashboard.kind !== "Dashboard") {
+      if ((dashboard.kind ?? undefined) !== undefined && dashboard.kind !== "Dashboard") {
         throw new ResourceStoreError(400, "Invalid", "dashboard kind must be Dashboard", { field: "dashboard.kind" });
       }
       if (body.overwrite !== undefined && typeof body.overwrite !== "boolean") {
@@ -5622,10 +5656,10 @@ export async function registerResourceRoutes(
         throw new ResourceStoreError(400, "Invalid", "message must be a string", { field: "message" });
       }
 
-      if (dashboard.apiVersion === undefined) {
-        const uidValue = dashboard.uid;
-        const idValue = dashboard.id;
-        const versionValue = dashboard.version;
+      if ((dashboard.apiVersion ?? undefined) === undefined) {
+        const uidValue = dashboard.uid ?? undefined;
+        const idValue = dashboard.id ?? undefined;
+        const versionValue = dashboard.version ?? undefined;
         if (uidValue !== undefined && typeof uidValue !== "string") {
           throw new ResourceStoreError(400, "Invalid", "dashboard.uid must be a string", { field: "dashboard.uid" });
         }
@@ -5706,18 +5740,10 @@ export async function registerResourceRoutes(
         )) {
           return reply;
         }
-        const annotations: Record<string, string> = {};
-        if (folderUid) annotations["grafana.app/folder"] = folderUid;
-        if (typeof body.message === "string" && body.message) annotations["grafana.app/message"] = body.message;
         const resourceBody: Record<string, unknown> = {
           apiVersion: "dashboard.grafana.app/v2",
           kind: "Dashboard",
-          metadata: {
-            name,
-            annotations,
-            labels: {},
-            ...(existing ? { resourceVersion: existing.metadata.resourceVersion } : {}),
-          },
+          metadata: legacyDashboardMetadata(existing, { name }, folderUid, body.message),
           spec: classicDashboardToV2Spec(
             dashboard,
             dataSourceStore?.list(identity.user.organizationId),
@@ -5771,6 +5797,8 @@ export async function registerResourceRoutes(
       }
 
       const spec = { ...incomingSpec };
+      spec.version ??= undefined;
+      spec.id ??= undefined;
       const specUid = typeof spec.uid === "string" ? spec.uid : "";
       const specVersion = spec.version;
       const internalId = spec.id;
@@ -5788,7 +5816,7 @@ export async function registerResourceRoutes(
       delete spec.version;
       delete spec.id;
 
-      const metadataName = metadata.name;
+      const metadataName = metadata.name ?? undefined;
       if (metadataName !== undefined && typeof metadataName !== "string") {
         throw new ResourceStoreError(400, "Invalid", "dashboard.metadata.name must be a string", {
           field: "dashboard.metadata.name",
@@ -5860,22 +5888,10 @@ export async function registerResourceRoutes(
       )) {
         return reply;
       }
-      const annotations: Record<string, string> = {};
-      if (folderUid) {
-        annotations["grafana.app/folder"] = folderUid;
-      }
-      if (typeof body.message === "string" && body.message) {
-        annotations["grafana.app/message"] = body.message;
-      }
       const resourceBody: Record<string, unknown> = {
         apiVersion: "dashboard.grafana.app/v2",
         kind: "Dashboard",
-        metadata: {
-          ...(name ? { name } : { generateName: "a" }),
-          annotations,
-          labels: {},
-          ...(existing ? { resourceVersion: existing.metadata.resourceVersion } : {}),
-        },
+        metadata: legacyDashboardMetadata(existing, name ? { name } : { generateName: "a" }, folderUid, body.message),
         spec,
       };
       const existingLegacySnapshot = name ? store.getClassicDashboardSnapshot(namespace, name) : null;
@@ -5994,7 +6010,6 @@ export async function registerResourceRoutes(
     ]),
   });
   app.get(advisorGroupPath, advisorGroupDocument);
-  app.get(`${advisorGroupPath}/`, advisorGroupDocument);
   app.post<{ Params: ResourceParams }>(
     `${advisorGroupPath}/namespaces/:namespace/register`,
     async (request, reply) => {
@@ -6065,7 +6080,6 @@ export async function registerResourceRoutes(
     groupVersion: `${quotasGroup}/${quotasVersion}`,
     resources: [],
   });
-  app.get(`/apis/${quotasGroup}/${quotasVersion}/`, quotasGroupDocument);
   app.get(`/apis/${quotasGroup}/${quotasVersion}`, quotasGroupDocument);
   app.get<{ Params: ResourceParams; Querystring: QuotaUsageQuery }>(
     `/apis/${quotasGroup}/${quotasVersion}/namespaces/:namespace/usage`,
@@ -6176,7 +6190,6 @@ export async function registerResourceRoutes(
       groupVersion: `${globalSearchGroup}/${globalSearchVersion}`,
       resources: [],
     });
-    app.get(`/apis/${globalSearchGroup}/${globalSearchVersion}/`, groupDocument);
     app.get(`/apis/${globalSearchGroup}/${globalSearchVersion}`, groupDocument);
     if (config.search?.globalSearchEnabled) {
       app.post<{ Params: ResourceParams; Body: unknown }>(
@@ -6187,11 +6200,9 @@ export async function registerResourceRoutes(
             return reply;
           }
           try {
-            const searchTeamIds = identity.method !== "service-account"
-              ? new Set(teamStore?.listTeamsForUser(identity.user.organizationId, identity.user.id).map((team) => team.id) ?? [])
-              : undefined;
-            const resourcePermission = (definition: ResourceDefinition, resource: ApiResource) =>
-              resourcePermissionLevel(store, teamStore, identity, definition, request.params.namespace, resource.metadata.name, searchTeamIds);
+            const resourcePermission = createResourcePermissionResolver(
+              store, teamStore, identity, folderDefinition, request.params.namespace,
+            );
             const canRead = (definition: ResourceDefinition, resource: ApiResource) =>
               !isFolderPermissionScoped(definition) || permissionAllows(resourcePermission(definition, resource), "read");
             const accessFor = (
@@ -6234,10 +6245,7 @@ export async function registerResourceRoutes(
               while (currentName && currentName !== "general" && !visited.has(currentName)) {
                 visited.add(currentName);
                 const folder = store.get(folderDefinition, request.params.namespace, currentName);
-                if (!folder || !permissionAllows(
-                  resourcePermissionLevel(store, teamStore, identity, folderDefinition, request.params.namespace, currentName),
-                  "read",
-                )) {
+                if (!folder || !permissionAllows(resourcePermission(folderDefinition, folder), "read")) {
                   path.unshift({ name: currentName, detached: true });
                   break;
                 }
@@ -6364,7 +6372,6 @@ export async function registerResourceRoutes(
         }]),
       });
     app.get(groupPath, groupDocument);
-    app.get(`${groupPath}/`, groupDocument);
   }
 
   for (const definition of annotationResourceDefinitions) {
@@ -6393,7 +6400,6 @@ export async function registerResourceRoutes(
       ],
     });
     app.get(path, listResources);
-    app.get(`${path}/`, listResources);
   }
 
   for (const definition of playlistResourceDefinitions) {
@@ -6422,7 +6428,6 @@ export async function registerResourceRoutes(
       ],
     });
     app.get(path, listResources);
-    app.get(`${path}/`, listResources);
   }
 
   for (const definition of [libraryPanelAlphaDefinition, libraryPanelDefinition]) {
@@ -6477,7 +6482,6 @@ export async function registerResourceRoutes(
       ],
     });
     app.get(path, listResources);
-    app.get(`${path}/`, listResources);
   }
 
   const pluginGroupPath = `/apis/${pluginDefinition.group}/${pluginDefinition.version}`;
@@ -6513,7 +6517,6 @@ export async function registerResourceRoutes(
     ],
   });
   app.get(pluginGroupPath, pluginGroupDocument);
-  app.get(`${pluginGroupPath}/`, pluginGroupDocument);
 
   app.get(`/apis/${folderDefinition.group}/${folderDefinition.version}/`, async (_request, reply) => reply.send({
     apiVersion: "v1",

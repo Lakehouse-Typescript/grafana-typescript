@@ -175,7 +175,7 @@ test("adds owner-reference storage when upgrading an existing resource schema", 
     assert.deepEqual(afterMigration.metadata.ownerReferences, [ownerReference]);
     assert.equal(
       database.get<{ version: number }>("SELECT MAX(version) AS version FROM grafana_resource_schema_migration")?.version,
-      11,
+      12,
     );
   } finally {
     database.close();
@@ -1344,7 +1344,7 @@ test("returns a readable-dashboard tag cloud across native and classic saves", a
     url: "/api/dashboards/db",
     headers,
     payload: {
-      dashboard: { title: "Classic tag source", uid: "classic-tag-source", tags: ["classic", "shared"] },
+      dashboard: { id: null, title: "Classic tag source", uid: "classic-tag-source", tags: ["classic", "shared"] },
       folderUid: "general",
     },
   });

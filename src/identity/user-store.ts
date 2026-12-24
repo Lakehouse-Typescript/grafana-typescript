@@ -1,7 +1,7 @@
-import { hash, compare } from "bcryptjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import type { SqliteDatabase } from "../database/sqlite-database.js";
+import { CredentialVerifier, type VerifyCredentialsOptions } from "./credential-verifier.js";
 import { UserStoreError } from '../error-definitions.js';
 
 
@@ -152,21 +152,23 @@ function userSortOrder(sort: string | undefined): string {
   if (!sort?.trim()) {
     return "u.login COLLATE NOCASE ASC, u.email COLLATE NOCASE ASC";
   }
-  const fields: Record<string, string> = {
-    "login-asc": "u.login COLLATE NOCASE ASC",
-    "login-desc": "u.login COLLATE NOCASE DESC",
-    "email-asc": "u.email COLLATE NOCASE ASC",
-    "email-desc": "u.email COLLATE NOCASE DESC",
-    "name-asc": "u.name COLLATE NOCASE ASC",
-    "name-desc": "u.name COLLATE NOCASE DESC",
-    "lastSeenAtAge-asc": "u.last_seen_at DESC",
-    "lastSeenAtAge-desc": "u.last_seen_at ASC",
-  };
-  const options = sort.split(",").map((entry) => entry.trim());
-  if (options.some((option) => !fields[option])) {
-    throw new UserStoreError(400, "BadRequest", "sort contains an unsupported option", { sort });
-  }
-  return options.map((option) => fields[option]).join(", ");
+  const fields = new Map([
+    ["login-asc", "u.login COLLATE NOCASE ASC"],
+    ["login-desc", "u.login COLLATE NOCASE DESC"],
+    ["email-asc", "u.email COLLATE NOCASE ASC"],
+    ["email-desc", "u.email COLLATE NOCASE DESC"],
+    ["name-asc", "u.name COLLATE NOCASE ASC"],
+    ["name-desc", "u.name COLLATE NOCASE DESC"],
+    ["lastSeenAtAge-asc", "u.last_seen_at DESC"],
+    ["lastSeenAtAge-desc", "u.last_seen_at ASC"],
+  ]);
+  return sort.split(",").map((entry) => {
+    const order = fields.get(entry.trim());
+    if (!order) {
+      throw new UserStoreError(400, "BadRequest", "sort contains an unsupported option", { sort });
+    }
+    return order;
+  }).join(", ");
 }
 
 function organizationUserSortOptions(sort: string | undefined): string[] {
@@ -352,6 +354,8 @@ const userSelect = `
 `;
 
 export class UserStore {
+  private readonly credentials = new CredentialVerifier();
+
   constructor(private readonly database: SqliteDatabase) {
     this.applyMigrations();
   }
@@ -402,7 +406,7 @@ export class UserStore {
       });
     }
 
-    const passwordHash = await hash(options.password, 12);
+    const passwordHash = await this.credentials.hash(options.password);
     const now = new Date().toISOString();
     const uid = `u${randomUUID().replaceAll("-", "")}`;
     const role = options.role ?? "Viewer";
@@ -462,7 +466,7 @@ export class UserStore {
       throw new UserStoreError(400, "BadRequest", "User login, email, and password must be set");
     }
     const organizationName = cleanOrganizationName(options.organizationName);
-    const passwordHash = await hash(options.password, 12);
+    const passwordHash = await this.credentials.hash(options.password);
     const now = new Date().toISOString();
     const uid = `u${randomUUID().replaceAll("-", "")}`;
     let userId: number;
@@ -522,12 +526,26 @@ export class UserStore {
     return created;
   }
 
-  async authenticate(login: string, password: string): Promise<UserIdentity | null> {
-    const row = this.findByLogin(login);
-    if (!row || row.disabled) {
+  /** Checks a password for a login name or email address. */
+  async authenticate(
+    loginOrEmail: string,
+    password: string,
+    options: VerifyCredentialsOptions = {},
+  ): Promise<UserIdentity | null> {
+    const candidate = this.findByLoginOrEmail(loginOrEmail);
+    const usable = candidate !== null && !candidate.disabled;
+    if (!await this.credentials.verify(
+      candidate?.login ?? loginOrEmail,
+      password,
+      usable ? candidate.password_hash : null,
+      options,
+    )) {
       return null;
     }
-    if (!await compare(password, row.password_hash)) {
+
+    // The account can change while its password is being checked.
+    const row = this.findByLoginOrEmail(loginOrEmail);
+    if (!row || row.disabled || row.id !== candidate?.id || row.password_hash !== candidate.password_hash) {
       return null;
     }
     const now = Date.now();
@@ -966,7 +984,8 @@ export class UserStore {
     if (!password) {
       throw new UserStoreError(400, "BadRequest", "password must be set", { field: "password" });
     }
-    const passwordHash = await hash(password, 12);
+    const passwordHash = await this.credentials.hash(password);
+    const login = this.database.get<{ login: string }>("SELECT login FROM grafana_user WHERE id = ?", userId)?.login;
     const result = this.database.transaction(() => {
       const update = this.database.run(
         "UPDATE grafana_user SET password_hash = ?, updated_at = ? WHERE id = ?",
@@ -982,6 +1001,18 @@ export class UserStore {
     if (result === 0) {
       throw new UserStoreError(404, "NotFound", `User ${userId} was not found`, { userId });
     }
+    if (login) {
+      this.credentials.clearFailures(login);
+    }
+  }
+
+  /** Returns the user's role in an organization, or `null` when the user is not a member. */
+  getOrganizationRole(userId: number, organizationId: number): OrganizationRole | null {
+    return this.database.get<{ role: OrganizationRole }>(
+      "SELECT role FROM grafana_org_user WHERE user_id = ? AND organization_id = ?",
+      userId,
+      organizationId,
+    )?.role ?? null;
   }
 
   async changeUserPassword(userId: number, oldPassword: string, newPassword: string): Promise<boolean> {
@@ -989,7 +1020,7 @@ export class UserStore {
       "SELECT password_hash FROM grafana_user WHERE id = ? AND disabled = 0",
       userId,
     );
-    if (!row || !await compare(oldPassword, row.password_hash)) {
+    if (!row || !await this.credentials.matches(oldPassword, row.password_hash)) {
       return false;
     }
     await this.setUserPassword(userId, newPassword);
@@ -1364,6 +1395,17 @@ export class UserStore {
   getByLogin(login: string): UserIdentity | null {
     const row = this.findByLogin(login);
     return row ? this.toIdentity(row) : null;
+  }
+
+  private findByLoginOrEmail(loginOrEmail: string): StoredUserRow | null {
+    const byLogin = this.findByLogin(loginOrEmail);
+    if (byLogin || !loginOrEmail.includes("@")) {
+      return byLogin;
+    }
+    return this.database.get<StoredUserRow>(
+      `${userSelect} WHERE u.email = ? COLLATE NOCASE ORDER BY ou.organization_id LIMIT 1`,
+      loginOrEmail.trim(),
+    ) ?? null;
   }
 
   private findByLogin(login: string): StoredUserRow | null {

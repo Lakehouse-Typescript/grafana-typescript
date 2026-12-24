@@ -246,10 +246,7 @@ async function authorizeNamespace(
   users: UserStore,
   config: GrafanaConfig,
 ): Promise<AuthorizedPreferenceRequest | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    request.cookies?.[config.auth.loginCookieName],
-  );
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     sendUnauthorized(reply, config.auth.basicAuthEnabled);
     return null;
@@ -278,10 +275,7 @@ async function authorizeLegacyRequest(
   users: UserStore,
   config: GrafanaConfig,
 ): Promise<AuthorizedPreferenceRequest | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    request.cookies?.[config.auth.loginCookieName],
-  );
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     sendUnauthorized(reply, config.auth.basicAuthEnabled);
     return null;
@@ -627,98 +621,95 @@ function registerLegacyOwnerRoutes(
   config: GrafanaConfig,
   teams?: TeamStore,
 ): void {
-  const routes = [path, `${path}/`];
-  for (const route of routes) {
-    app.get(route, async (request, reply) => {
-      const authorized = await authorizeLegacyRequest(request, reply, authentication, users, config);
-      if (!authorized) {
-        return reply;
-      }
-      let owner: PreferenceOwner;
-      try {
-        owner = ownerFor(authorized, request);
-      } catch (error) {
-        return sendError(reply, error);
-      }
-      if (!canReadOwner(authorized.identity, owner, authorized.organizationId, teams)) {
-        return sendForbidden(reply);
-      }
-      return reply.send(store.get(preferencesDefinition, authorized.namespace, owner.name)?.spec ?? {});
-    });
+  app.get(path, async (request, reply) => {
+    const authorized = await authorizeLegacyRequest(request, reply, authentication, users, config);
+    if (!authorized) {
+      return reply;
+    }
+    let owner: PreferenceOwner;
+    try {
+      owner = ownerFor(authorized, request);
+    } catch (error) {
+      return sendError(reply, error);
+    }
+    if (!canReadOwner(authorized.identity, owner, authorized.organizationId, teams)) {
+      return sendForbidden(reply);
+    }
+    return reply.send(store.get(preferencesDefinition, authorized.namespace, owner.name)?.spec ?? {});
+  });
 
-    app.put(route, async (request, reply) => {
-      const authorized = await authorizeLegacyRequest(request, reply, authentication, users, config);
-      if (!authorized) {
-        return reply;
+  app.put(path, async (request, reply) => {
+    const authorized = await authorizeLegacyRequest(request, reply, authentication, users, config);
+    if (!authorized) {
+      return reply;
+    }
+    let owner: PreferenceOwner;
+    try {
+      owner = ownerFor(authorized, request);
+    } catch (error) {
+      return sendError(reply, error);
+    }
+    if (!canWriteOwner(authorized.identity, owner, authorized.organizationId, teams)) {
+      return sendForbidden(reply);
+    }
+    try {
+      const body = asRecord(request.body);
+      if (!body) {
+        badRequest();
       }
-      let owner: PreferenceOwner;
-      try {
-        owner = ownerFor(authorized, request);
-      } catch (error) {
-        return sendError(reply, error);
-      }
-      if (!canWriteOwner(authorized.identity, owner, authorized.organizationId, teams)) {
-        return sendForbidden(reply);
-      }
-      try {
-        const body = asRecord(request.body);
-        if (!body) {
-          badRequest();
-        }
-        const spec = legacyPreferenceSpec(store, authorized.namespace, body, false);
-        const existing = store.get(preferencesDefinition, authorized.namespace, owner.name);
-        const candidate = resourceBody(preferencesDefinition, owner, spec, existing);
-        validatePreferencesResourceBody(candidate, preferencesDefinition);
-        store.replace(
-          preferencesDefinition,
-          authorized.namespace,
-          owner.name,
-          candidate,
-        );
-        return reply.send({ message: "Preferences updated" });
-      } catch (error) {
-        return sendError(reply, error);
-      }
-    });
+      const spec = legacyPreferenceSpec(store, authorized.namespace, body, false);
+      const existing = store.get(preferencesDefinition, authorized.namespace, owner.name);
+      const candidate = resourceBody(preferencesDefinition, owner, spec, existing);
+      validatePreferencesResourceBody(candidate, preferencesDefinition);
+      store.replace(
+        preferencesDefinition,
+        authorized.namespace,
+        owner.name,
+        candidate,
+      );
+      return reply.send({ message: "Preferences updated" });
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
 
-    app.patch(route, async (request, reply) => {
-      const authorized = await authorizeLegacyRequest(request, reply, authentication, users, config);
-      if (!authorized) {
-        return reply;
+  app.patch(path, async (request, reply) => {
+    const authorized = await authorizeLegacyRequest(request, reply, authentication, users, config);
+    if (!authorized) {
+      return reply;
+    }
+    let owner: PreferenceOwner;
+    try {
+      owner = ownerFor(authorized, request);
+    } catch (error) {
+      return sendError(reply, error);
+    }
+    if (!canWriteOwner(authorized.identity, owner, authorized.organizationId, teams)) {
+      return sendForbidden(reply);
+    }
+    try {
+      const body = asRecord(request.body);
+      if (!body) {
+        badRequest();
       }
-      let owner: PreferenceOwner;
-      try {
-        owner = ownerFor(authorized, request);
-      } catch (error) {
-        return sendError(reply, error);
-      }
-      if (!canWriteOwner(authorized.identity, owner, authorized.organizationId, teams)) {
-        return sendForbidden(reply);
-      }
-      try {
-        const body = asRecord(request.body);
-        if (!body) {
-          badRequest();
-        }
-        const patch = legacyPreferenceSpec(store, authorized.namespace, body, true);
-        const existing = store.get(preferencesDefinition, authorized.namespace, owner.name);
-        const spec = existing
-          ? mergePatch(existing.spec, patch)
-          : patch;
-        const candidate = resourceBody(preferencesDefinition, owner, spec, existing);
-        validatePreferencesResourceBody(candidate, preferencesDefinition);
-        store.replace(
-          preferencesDefinition,
-          authorized.namespace,
-          owner.name,
-          candidate,
-        );
-        return reply.send({ message: "Preferences updated" });
-      } catch (error) {
-        return sendError(reply, error);
-      }
-    });
-  }
+      const patch = legacyPreferenceSpec(store, authorized.namespace, body, true);
+      const existing = store.get(preferencesDefinition, authorized.namespace, owner.name);
+      const spec = existing
+        ? mergePatch(existing.spec, patch)
+        : patch;
+      const candidate = resourceBody(preferencesDefinition, owner, spec, existing);
+      validatePreferencesResourceBody(candidate, preferencesDefinition);
+      store.replace(
+        preferencesDefinition,
+        authorized.namespace,
+        owner.name,
+        candidate,
+      );
+      return reply.send({ message: "Preferences updated" });
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
 }
 
 export function registerPreferencesRoutes(

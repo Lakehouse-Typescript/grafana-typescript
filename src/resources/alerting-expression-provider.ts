@@ -164,16 +164,15 @@ function timeValue(value: unknown): number | undefined {
   return undefined;
 }
 
-function fieldLabels(field: DataFrameField, fallbackName?: string): Record<string, string> {
-  const labels = normalizedLabels(field.labels);
-  if (Object.keys(labels).length === 0 && fallbackName) {
-    return { __name__: fallbackName };
-  }
-  return labels;
-}
-
 function dataFramesToSeries(frames: DataFrame[]): EvaluationSeries[] {
   const output: EvaluationSeries[] = [];
+  const unlabelled: Array<{ series: EvaluationSeries; name: string }> = [];
+  const addFieldSeries = (field: DataFrameField, series: EvaluationSeries): void => {
+    if (Object.keys(series.labels).length === 0) {
+      unlabelled.push({ series, name: field.name });
+    }
+    output.push(series);
+  };
   for (const frame of frames) {
     if (!frame?.schema || !Array.isArray(frame.schema.fields) || !frame.data || !Array.isArray(frame.data.values)) {
       throw new TypeError("A data-source query returned an invalid data frame");
@@ -215,17 +214,18 @@ function dataFramesToSeries(frames: DataFrame[]): EvaluationSeries[] {
               return field && value !== null && value !== undefined ? [[field.name, String(value)]] : [];
             }));
             const labels = normalizedLabels({ ...dimensionLabels, ...normalizedLabels(valueField.labels) });
-            const seriesLabels = Object.keys(labels).length > 0 ? labels : fieldLabels(valueField, valueField.name);
-            const key = labelsKey(seriesLabels);
+            const key = labelsKey(labels);
             let series = grouped.get(key);
             if (!series) {
-              series = { labels: seriesLabels, times: [], values: [] };
+              series = { labels, times: [], values: [] };
               grouped.set(key, series);
             }
             series.times?.push(time);
             series.values.push(numericValue(valueColumn[row]));
           }
-          output.push(...grouped.values());
+          for (const series of grouped.values()) {
+            addFieldSeries(valueField, series);
+          }
           continue;
         }
         const times: number[] = [];
@@ -238,7 +238,7 @@ function dataFramesToSeries(frames: DataFrame[]): EvaluationSeries[] {
           times.push(time);
           values.push(numericValue(valueColumn[row]));
         }
-        output.push({ labels: fieldLabels(valueField, valueField.name), times, values });
+        addFieldSeries(valueField, { labels: normalizedLabels(valueField.labels), times, values });
         continue;
       }
       if (dimensionIndexes.length > 0) {
@@ -253,7 +253,13 @@ function dataFramesToSeries(frames: DataFrame[]): EvaluationSeries[] {
         }
         continue;
       }
-      output.push({ labels: fieldLabels(valueField, valueField.name), values: valueColumn.map(numericValue) });
+      addFieldSeries(valueField, { labels: normalizedLabels(valueField.labels), values: valueColumn.map(numericValue) });
+    }
+  }
+  // A single unlabelled series joins with every other series; only several of them need a name to stay apart.
+  if (unlabelled.length > 1) {
+    for (const { series, name } of unlabelled) {
+      series.labels = { __name__: name };
     }
   }
   return output;
@@ -636,6 +642,15 @@ function expressionReference(value: unknown, field: string): string {
   return refId;
 }
 
+// Spreading a long series into Math.min or Math.max overflows the call stack.
+function minimumValue(values: readonly number[]): number {
+  return values.reduce((minimum, value) => Math.min(minimum, value), Number.POSITIVE_INFINITY);
+}
+
+function maximumValue(values: readonly number[]): number {
+  return values.reduce((maximum, value) => Math.max(maximum, value), Number.NEGATIVE_INFINITY);
+}
+
 function reducerValue(values: Array<number | null>, reducer: string, mode: string, replacement: number): number | null {
   const normalizedMode = mode || "strict";
   const isNonNumber = (value: number | null): boolean => value === null || !Number.isFinite(value);
@@ -660,7 +675,7 @@ function reducerValue(values: Array<number | null>, reducer: string, mode: strin
       return normalizedMode === "dropNN" ? valuesForReduction.length : values.length;
     case "last": {
       if (normalizedMode === "strict") {
-        return values.at(-1) ?? Number.NaN;
+        return values.length === 0 ? Number.NaN : values.at(-1)!;
       }
       return mapOutput(numericValues.at(-1) ?? Number.NaN);
     }
@@ -681,13 +696,13 @@ function reducerValue(values: Array<number | null>, reducer: string, mode: strin
       if (strictInvalid || valuesForReduction.length === 0) {
         return normalizedMode === "strict" ? Number.NaN : mapOutput(Number.NaN);
       }
-      return Math.min(...numericValues);
+      return minimumValue(numericValues);
     }
     case "max": {
       if (strictInvalid || valuesForReduction.length === 0) {
         return normalizedMode === "strict" ? Number.NaN : mapOutput(Number.NaN);
       }
-      return Math.max(...numericValues);
+      return maximumValue(numericValues);
     }
     case "median": {
       if (strictInvalid || valuesForReduction.length === 0) {
@@ -758,8 +773,8 @@ function resampleReducer(values: MathValue[], reducer: string): MathValue {
   }
   const numbers = values as number[];
   switch (reducer) {
-    case "min": return Math.min(...numbers);
-    case "max": return Math.max(...numbers);
+    case "min": return minimumValue(numbers);
+    case "max": return maximumValue(numbers);
     case "mean": return numbers.reduce((sum, value) => sum + value, 0) / numbers.length;
     case "sum": return numbers.reduce((sum, value) => sum + value, 0);
     default: throw new TypeError(`Resample downsampler ${reducer} is not supported`);
@@ -848,9 +863,9 @@ function classicReducerValue(values: MathValue[], reducer: string): MathValue {
     case "sum":
       return numeric.length > 0 ? numeric.reduce((sum, value) => sum + value, 0) : null;
     case "min":
-      return numeric.length > 0 ? Math.min(...numeric) : null;
+      return numeric.length > 0 ? minimumValue(numeric) : null;
     case "max":
-      return numeric.length > 0 ? Math.max(...numeric) : null;
+      return numeric.length > 0 ? maximumValue(numeric) : null;
     case "count":
       return values.length;
     case "last":
@@ -1000,35 +1015,53 @@ function thresholdValue(value: number, evaluatorType: string, params: number[]):
     case "ne": return first !== undefined && value !== first;
     case "within_range": return first !== undefined && second !== undefined && value > first && value < second;
     case "outside_range": return first !== undefined && second !== undefined && (value < first || value > second);
+    case "within_range_included":
     case "within_range_inclusive": return first !== undefined && second !== undefined && value >= first && value <= second;
+    case "outside_range_included":
     case "outside_range_inclusive": return first !== undefined && second !== undefined && (value <= first || value >= second);
     default: throw new TypeError(`Threshold evaluator ${evaluatorType} is not supported`);
   }
 }
 
-function thresholdSeries(input: EvaluationSeries[], model: Record<string, unknown>): EvaluationSeries[] {
+const thresholdRangeEvaluators = new Set([
+  "within_range", "outside_range", "within_range_included", "outside_range_included", "within_range_inclusive", "outside_range_inclusive",
+]);
+
+function thresholdEvaluator(value: unknown): (sample: number) => boolean {
+  const evaluator = asRecord(value);
+  const evaluatorType = evaluator?.type;
+  const rawParams = evaluator?.params;
+  if (typeof evaluatorType !== "string" || !Array.isArray(rawParams) || rawParams.some((param) => typeof param !== "number" || !Number.isFinite(param))) {
+    throw new TypeError("Threshold expressions require a numeric evaluator");
+  }
+  const params = rawParams as number[];
+  const expectedParameterCount = thresholdRangeEvaluators.has(evaluatorType) ? 2 : 1;
+  if (params.length !== expectedParameterCount) {
+    throw new TypeError(`Threshold evaluator ${evaluatorType} requires ${expectedParameterCount} numeric parameters`);
+  }
+  return (sample) => thresholdValue(sample, evaluatorType, params);
+}
+
+function thresholdSeries(
+  input: EvaluationSeries[],
+  model: Record<string, unknown>,
+  wasAlerting: (labels: Record<string, string>) => boolean,
+): EvaluationSeries[] {
   const conditions = model.conditions;
   if (!Array.isArray(conditions) || conditions.length !== 1) {
     throw new TypeError("Threshold expressions require exactly one condition");
   }
   const condition = asRecord(conditions[0]);
-  const evaluator = asRecord(condition?.evaluator);
-  const evaluatorType = evaluator?.type;
-  const rawParams = evaluator?.params;
-  if (typeof evaluatorType !== "string" || !Array.isArray(rawParams) || rawParams.some((value) => typeof value !== "number" || !Number.isFinite(value))) {
-    throw new TypeError("Threshold expressions require a numeric evaluator");
-  }
-  const params = rawParams as number[];
-  const rangeEvaluators = new Set(["within_range", "outside_range", "within_range_inclusive", "outside_range_inclusive"]);
-  const expectedParameterCount = rangeEvaluators.has(evaluatorType) ? 2 : 1;
-  if (params.length !== expectedParameterCount) {
-    throw new TypeError(`Threshold evaluator ${evaluatorType} requires ${expectedParameterCount} numeric parameters`);
-  }
+  const alerts = thresholdEvaluator(condition?.evaluator);
+  const recovers = condition?.unloadEvaluator === undefined || condition.unloadEvaluator === null
+    ? undefined
+    : thresholdEvaluator(condition.unloadEvaluator);
   return input.map((item) => {
-    const value = item.values.at(-1);
+    // An alerting series stays alerting until it meets the recovery threshold.
+    const exceeds = recovers && wasAlerting(item.labels) ? (value: number) => !recovers(value) : alerts;
     return {
-      labels: item.labels,
-      values: [value === undefined || value === null ? null : thresholdValue(value, evaluatorType, params) ? 1 : 0],
+      ...item,
+      values: item.values.map((value) => value === null ? null : exceeds(value) ? 1 : 0),
     };
   });
 }
@@ -1197,6 +1230,13 @@ export class DataSourceAlertRuleEvaluationProvider implements AlertRuleEvaluatio
       }
     }
     const organizationId = namespaceOrganizationId(context.namespace);
+    const staticLabels = normalizedLabels(context.rule.spec.labels);
+    // States that the no-data or error policy caused say nothing about the threshold, unless they kept an earlier state.
+    const alertingLabels = new Set(context.previousInstances
+      .filter(({ state, evaluationCause, stateReason }) =>
+        (state === "Firing" || state === "Pending") && (evaluationCause === undefined || stateReason === "KeepLast"))
+      .map(({ labels }) => labelsKey(labels)));
+    const wasAlerting = (labels: Record<string, string>): boolean => alertingLabels.has(labelsKey({ ...labels, ...staticLabels }));
     const evaluated = new Map<string, EvaluationSeries[]>();
     const evaluatedFrames = new Map<string, DataFrame[]>();
     const warnings: string[] = [];
@@ -1214,7 +1254,7 @@ export class DataSourceAlertRuleEvaluationProvider implements AlertRuleEvaluatio
           if (modelType === "reduce") {
             output = reduceSeries(evaluated.get(entry.dependencies[0]!) ?? [], entry.model);
           } else if (modelType === "threshold") {
-            output = thresholdSeries(evaluated.get(entry.dependencies[0]!) ?? [], entry.model);
+            output = thresholdSeries(evaluated.get(entry.dependencies[0]!) ?? [], entry.model, wasAlerting);
           } else if (modelType === "math") {
             output = mathSeries(entry.math!, entry.dependencies, evaluated);
           } else if (modelType === "resample") {
@@ -1269,7 +1309,6 @@ export class DataSourceAlertRuleEvaluationProvider implements AlertRuleEvaluatio
         ...(warnings.length > 0 ? { warnings } : {}),
       };
     }
-    const staticLabels = normalizedLabels(context.rule.spec.labels);
     const instances: AlertInstanceEvaluation[] = [];
     const seen = new Set<string>();
     for (const item of sourceSeries) {

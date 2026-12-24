@@ -1,51 +1,17 @@
 #!/usr/bin/env node
-import { pathToFileURL } from "node:url";
-import { resolve } from "node:path";
+import { createRequire } from "node:module";
+import { parseArgs } from "node:util";
 
-import { createGrafanaApp } from "./app.js";
-import { loadConfig, type GrafanaConfig } from "./config.js";
-import { SqliteDatabase } from "./database/sqlite-database.js";
-import { UserStore } from "./identity/user-store.js";
-import { TeamStore } from "./identity/team-store.js";
-import { ServiceAccountStore } from "./identity/service-account-store.js";
-import { DataSourceStore } from "./datasources/store.js";
-import { ResourceStore } from "./resources/resource-store.js";
+import { startGrafanaServer } from "./server.js";
 
-export async function startGrafanaServer(config: GrafanaConfig = loadConfig()) {
-  const database = new SqliteDatabase(config.database.path);
-  let app: ReturnType<typeof createGrafanaApp> | undefined;
-  try {
-    const users = new UserStore(database);
-    const teams = new TeamStore(database);
-    const serviceAccounts = new ServiceAccountStore(database);
-    const resources = new ResourceStore(database, config.security.encryptionKey);
-    const dataSources = new DataSourceStore(database, config.security.encryptionKey);
-    await users.ensureInitialAdmin(config.security);
-    app = createGrafanaApp({
-      config,
-      database,
-      userStore: users,
-      serviceAccountStore: serviceAccounts,
-      resourceStore: resources,
-      teamStore: teams,
-      dataSourceStore: dataSources,
-    });
-    await app.listen({ host: config.server.host, port: config.server.port });
-    return app;
-  } catch (error) {
-    try {
-      await app?.close();
-    } catch {
-      // Keep the startup failure as the reported error.
-    }
-    try {
-      database.close();
-    } catch {
-      // Keep the startup failure as the reported error.
-    }
-    throw error;
-  }
-}
+const usage = `Usage: grafana-typescript [options]
+
+Starts the server. Configure it with GRAFANA_TYPESCRIPT_* environment variables, which the README lists.
+
+Options:
+  -h, --help     Show this help
+  -v, --version  Show the package version
+`;
 
 async function run(): Promise<void> {
   const app = await startGrafanaServer();
@@ -75,8 +41,29 @@ async function run(): Promise<void> {
   console.info(`Grafana TypeScript listening on ${listeningAddress}`);
 }
 
-const invokedPath = process.argv[1];
-if (invokedPath && import.meta.url === pathToFileURL(resolve(invokedPath)).href) {
+function readOptions(): { help?: boolean | undefined; version?: boolean | undefined } | null {
+  try {
+    return parseArgs({
+      options: {
+        help: { type: "boolean", short: "h" },
+        version: { type: "boolean", short: "v" },
+      },
+    }).values;
+  } catch (error) {
+    console.error(`${error instanceof Error ? error.message : String(error)}\n\n${usage}`);
+    return null;
+  }
+}
+
+const options = readOptions();
+if (!options) {
+  process.exitCode = 1;
+} else if (options.help) {
+  process.stdout.write(usage);
+} else if (options.version) {
+  const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
+  console.info(version);
+} else {
   void run().catch((error: unknown) => {
     console.error("Grafana TypeScript failed to start", error);
     process.exitCode = 1;

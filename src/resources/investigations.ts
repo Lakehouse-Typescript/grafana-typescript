@@ -397,5 +397,4 @@ export function registerInvestigationsDiscovery(app: FastifyInstance): void {
     ],
   });
   app.get(path, discovery);
-  app.get(`${path}/`, discovery);
 }

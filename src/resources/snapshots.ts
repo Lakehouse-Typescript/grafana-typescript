@@ -18,6 +18,9 @@ const version = "v0alpha1";
 const resource = "snapshots";
 const kind = "Snapshot";
 
+/** The latest moment that a JavaScript `Date` can represent. */
+const MAX_DATE_MS = 8.64e15;
+
 const dashboardDefinition: ResourceDefinition = {
   group,
   version: "v2",
@@ -217,15 +220,6 @@ function publicMode(config: GrafanaConfig): boolean {
   return config.snapshots?.publicMode ?? false;
 }
 
-async function authenticateRequest(
-  request: FastifyRequest,
-  authentication: AuthenticationService,
-  config: GrafanaConfig,
-): Promise<AuthenticatedIdentity | null> {
-  const token = request.cookies?.[config.auth.loginCookieName];
-  return authentication.authenticate(request.headers.authorization, token || undefined);
-}
-
 function authorizeNativeApi(reply: FastifyReply, config: GrafanaConfig): boolean {
   if (!nativeApiEnabled(config)) {
     forbidden(reply, "kubernetes snapshots feature is not enabled");
@@ -407,7 +401,7 @@ function snapshotCreateBody(
     throw new ResourceStoreError(403, "Forbidden", "External dashboard creation is disabled");
   }
   const expiresSeconds = typeof body.expires === "number" ? body.expires : 0;
-  if (expiresSeconds > Math.floor(Number.MAX_SAFE_INTEGER / 1_000)) {
+  if (Date.now() + expiresSeconds * 1_000 > MAX_DATE_MS) {
     throw new ResourceStoreError(400, "BadRequest", "expires exceeds the supported range");
   }
   const uid = typeof dashboard.uid === "string" ? dashboard.uid : "";
@@ -490,14 +484,41 @@ function snapshotExpiredResponse(reply: FastifyReply) {
   return errorResponse(reply, new ResourceStoreError(404, "NotFound", "Dashboard snapshot not found"));
 }
 
+/** Matches like SQL's `LIKE '%query%'`. A regular expression here would let a query full of `%` stall the server. */
 function matchesSnapshotTitle(title: string, query: string): boolean {
-  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replaceAll("%", ".*").replaceAll("_", ".");
-  return new RegExp(escaped, "i").test(title);
+  const text = title.toLowerCase();
+  let position = 0;
+  for (const part of query.toLowerCase().split("%")) {
+    const start = indexOfPattern(text, part, position);
+    if (start < 0) {
+      return false;
+    }
+    position = start + part.length;
+  }
+  return true;
+}
+
+/** Finds `pattern`, in which `_` stands for any one character. */
+function indexOfPattern(text: string, pattern: string, from: number): number {
+  if (!pattern.includes("_")) {
+    return text.indexOf(pattern, from);
+  }
+  for (let start = from; start + pattern.length <= text.length; start += 1) {
+    let offset = 0;
+    while (offset < pattern.length && (pattern[offset] === "_" || pattern[offset] === text[start + offset])) {
+      offset += 1;
+    }
+    if (offset === pattern.length) {
+      return start;
+    }
+  }
+  return -1;
 }
 
 function toLegacySnapshot(snapshot: { resource: ApiResource; storedSpec: Record<string, unknown> }) {
   const created = snapshot.resource.metadata.creationTimestamp;
-  const expires = typeof snapshot.storedSpec.expires === "number" && snapshot.storedSpec.expires > 0
+  const expires = typeof snapshot.storedSpec.expires === "number" && snapshot.storedSpec.expires > 0 &&
+      snapshot.storedSpec.expires <= MAX_DATE_MS
     ? new Date(snapshot.storedSpec.expires).toISOString()
     : new Date("2070-01-01T00:00:00.000Z").toISOString();
   return {
@@ -526,7 +547,7 @@ export function registerSnapshotRoutes(
     if (!authorizeNativeApi(reply, config)) {
       return reply;
     }
-    const identity = await authenticateRequest(request, authentication, config);
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       return unauthorized(reply, config);
     }
@@ -567,7 +588,7 @@ export function registerSnapshotRoutes(
     if (!authorizeNativeApi(reply, config)) {
       return reply;
     }
-    const identity = await authenticateRequest(request, authentication, config);
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       return unauthorized(reply, config);
     }
@@ -599,7 +620,7 @@ export function registerSnapshotRoutes(
     if (!authorizeNativeApi(reply, config)) {
       return reply;
     }
-    const identity = await authenticateRequest(request, authentication, config);
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       return unauthorized(reply, config);
     }
@@ -628,7 +649,7 @@ export function registerSnapshotRoutes(
     if (!authorizeNativeApi(reply, config)) {
       return reply;
     }
-    const identity = await authenticateRequest(request, authentication, config);
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       return unauthorized(reply, config);
     }
@@ -649,7 +670,7 @@ export function registerSnapshotRoutes(
     if (!authorizeNativeApi(reply, config)) {
       return reply;
     }
-    const identity = await authenticateRequest(request, authentication, config);
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       return unauthorized(reply, config);
     }
@@ -679,7 +700,7 @@ export function registerSnapshotRoutes(
     if (!snapshotEnabled(config)) {
       return forbidden(reply, "Dashboard Snapshots are disabled");
     }
-    const identity = await authenticateRequest(request, authentication, config);
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       return unauthorized(reply, config);
     }
@@ -710,30 +731,7 @@ export function registerSnapshotRoutes(
     if (!snapshotEnabled(config)) {
       return forbidden(reply, "Dashboard Snapshots are disabled");
     }
-    const identity = await authenticateRequest(request, authentication, config);
-    if (!publicMode(config) && !identity) {
-      return unauthorized(reply, config);
-    }
-    const namespace = namespaceForOrganization(identity?.user.organizationId ?? 1);
-    try {
-      return reply.code(200).send(snapshotCreateBody(
-        request.body,
-        identity,
-        namespace,
-        store,
-        teams,
-        config,
-        request,
-      ));
-    } catch (error) {
-      return errorResponse(reply, error);
-    }
-  });
-  app.post<{ Body: unknown }>("/api/snapshots/", async (request, reply) => {
-    if (!snapshotEnabled(config)) {
-      return forbidden(reply, "Dashboard Snapshots are disabled");
-    }
-    const identity = await authenticateRequest(request, authentication, config);
+    const identity = await authentication.authenticateRequest(request);
     if (!publicMode(config) && !identity) {
       return unauthorized(reply, config);
     }
@@ -757,9 +755,10 @@ export function registerSnapshotRoutes(
     if (!snapshotEnabled(config)) {
       return forbidden(reply, "Dashboard Snapshots are disabled");
     }
-    const identity = await authenticateRequest(request, authentication, config);
-    const namespace = namespaceForOrganization(identity?.user.organizationId ?? 1);
-    const snapshot = getSnapshot(store, namespace, request.params.key);
+    // A share link works for anyone who has its key, whichever organization they belong to.
+    const snapshot = allOrganizationNamespaces(users)
+      .map((namespace) => getSnapshot(store, namespace, request.params.key))
+      .find((candidate) => candidate !== null);
     if (!snapshot) {
       return snapshotExpiredResponse(reply);
     }
@@ -784,16 +783,17 @@ export function registerSnapshotRoutes(
     if (!snapshotEnabled(config)) {
       return forbidden(reply, "Dashboard Snapshots are disabled");
     }
-    const identity = await authenticateRequest(request, authentication, config);
-    if (!identity && !publicMode(config)) {
+    const identity = await authentication.authenticateRequest(request);
+    // The key is part of the share link, so holding it must not be enough. The delete key covers that case.
+    if (!identity) {
       return unauthorized(reply, config);
     }
-    const namespace = namespaceForOrganization(identity?.user.organizationId ?? 1);
+    const namespace = namespaceForOrganization(identity.user.organizationId);
     const snapshot = getSnapshot(store, namespace, request.params.key);
     if (!snapshot) {
       return notFound(reply, request.params.key);
     }
-    if (identity && !canDeleteSnapshot(store, teams, identity, snapshot)) {
+    if (!canDeleteSnapshot(store, teams, identity, snapshot)) {
       return forbidden(reply, "Access denied to this snapshot");
     }
     store.delete(snapshotDefinition, namespace, request.params.key);
@@ -807,7 +807,7 @@ export function registerSnapshotRoutes(
     if (!snapshotEnabled(config)) {
       return forbidden(reply, "Dashboard Snapshots are disabled");
     }
-    const identity = await authenticateRequest(request, authentication, config);
+    const identity = await authentication.authenticateRequest(request);
     if (!identity && !publicMode(config)) {
       return unauthorized(reply, config);
     }
@@ -829,14 +829,7 @@ export function registerSnapshotRoutes(
   });
 
   app.get("/api/snapshot/shared-options", async (request, reply) => {
-    const identity = await authenticateRequest(request, authentication, config);
-    if (!identity) {
-      return unauthorized(reply, config);
-    }
-    return reply.send(snapshotSharingOptions(config));
-  });
-  app.get("/api/snapshot/shared-options/", async (request, reply) => {
-    const identity = await authenticateRequest(request, authentication, config);
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       return unauthorized(reply, config);
     }

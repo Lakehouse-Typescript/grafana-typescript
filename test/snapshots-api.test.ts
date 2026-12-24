@@ -229,3 +229,89 @@ test("requires source dashboard visibility and reports snapshot settings", async
   });
   assert.equal(missingDashboard.statusCode, 400);
 });
+
+test("requires a signed-in user to delete a snapshot by its public key", async (context) => {
+  const { app } = await createApp(context, { publicMode: true });
+  const created = await app.inject({
+    method: "POST",
+    url: "/api/snapshots",
+    headers: { authorization: basic("admin", "admin") },
+    payload: { dashboard: { title: "Shared" } },
+  });
+  const { key } = created.json() as { key: string };
+  assert.equal((await app.inject({ method: "DELETE", url: `/api/snapshots/${key}` })).statusCode, 401);
+  assert.equal((await app.inject({ method: "GET", url: `/api/snapshots/${key}` })).statusCode, 200);
+});
+
+test("opens a snapshot link for a user of another organization", async (context) => {
+  const { app, users } = await createApp(context);
+  await createDashboard(app, "sales-overview");
+  const admin = users.getProfileByLoginOrEmail("admin");
+  assert.ok(admin);
+  const other = users.createOrganization("Other organization", admin.id);
+  await users.createUser({
+    login: "other-viewer",
+    email: "other-viewer@example.test",
+    password: "viewer-password",
+    organizationId: other.id,
+    role: "Viewer",
+  });
+  const created = await app.inject({
+    method: "POST",
+    url: "/api/snapshots",
+    headers: { authorization: basic("admin", "admin") },
+    payload: { dashboard: { uid: "sales-overview", title: "Shared" } },
+  });
+  assert.equal(created.statusCode, 200, created.body);
+  const read = await app.inject({
+    method: "GET",
+    url: `/api/snapshots/${created.json().key}`,
+    headers: { authorization: basic("other-viewer", "viewer-password") },
+  });
+  assert.equal(read.statusCode, 200, read.body);
+  assert.equal(read.json().dashboard.title, "Shared");
+});
+
+test("matches snapshot titles with wildcards in linear time", async (context) => {
+  const { app } = await createApp(context);
+  await createDashboard(app, "sales-overview");
+  const headers = { authorization: basic("admin", "admin") };
+  for (const name of ["Sales weekly", "a".repeat(200), "100% done"]) {
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/snapshots",
+      headers,
+      payload: { name, dashboard: { uid: "sales-overview", title: name } },
+    });
+    assert.equal(created.statusCode, 200, created.body);
+  }
+  const search = async (query: string) => {
+    const response = await app.inject({ method: "GET", url: legacyDashboard, query: { query }, headers });
+    assert.equal(response.statusCode, 200, response.body);
+    return (response.json() as Array<{ name: string }>).map((snapshot) => snapshot.name).sort();
+  };
+  assert.deepEqual(await search("WEEK"), ["Sales weekly"]);
+  assert.deepEqual(await search("sal%kly"), ["Sales weekly"]);
+  assert.deepEqual(await search("s_les"), ["Sales weekly"]);
+  assert.deepEqual(await search("kly%sal"), []);
+  assert.deepEqual(await search("(week"), []);
+
+  const startedAt = performance.now();
+  assert.deepEqual(await search(`${"a%".repeat(40)}b`), []);
+  assert.ok(performance.now() - startedAt < 2_000);
+});
+
+test("rejects a snapshot expiry that no date can hold", async (context) => {
+  const { app } = await createApp(context);
+  await createDashboard(app, "sales-overview");
+  const headers = { authorization: basic("admin", "admin") };
+  const tooLate = await app.inject({
+    method: "POST",
+    url: "/api/snapshots",
+    headers,
+    payload: { expires: 9_000_000_000_000, dashboard: { uid: "sales-overview", title: "Too late" } },
+  });
+  assert.equal(tooLate.statusCode, 400, tooLate.body);
+  assert.match(tooLate.json().message, /expires/);
+  assert.equal((await app.inject({ method: "GET", url: legacyDashboard, headers })).statusCode, 200);
+});

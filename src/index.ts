@@ -373,5 +373,5 @@ export {
   type ProvisioningVersion,
 } from "./resources/provisioning.js";
 export type { SecureValueReference } from "./resources/resource-store.js";
-export { startGrafanaServer } from "./main.js";
+export { startGrafanaServer } from "./server.js";
 export { LocalProvisioningActionProvider } from "./resources/local-provisioning.js";

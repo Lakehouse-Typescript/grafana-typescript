@@ -417,3 +417,27 @@ test("applies dashboard permissions to dashboard annotations", async (context) =
   });
   assert.equal(deniedNativeWrite.statusCode, 403);
 });
+
+test("matches annotation tags as key and value pairs", async (context) => {
+  const { app } = await createAnnotationsApp(context);
+  const headers = { authorization: basic() };
+  for (const [text, tags] of [
+    ["to staging", ["env:staging", "deploy"]],
+    ["to production", ["env:production", "deploy", "formula=a"]],
+  ] as const) {
+    const created = await app.inject({ method: "POST", url: "/api/annotations", headers, payload: { text, tags } });
+    assert.equal(created.statusCode, 200, created.body);
+  }
+  const texts = async (query: string) => {
+    const response = await app.inject({ method: "GET", url: `/api/annotations?${query}`, headers });
+    assert.equal(response.statusCode, 200, response.body);
+    return (response.json() as Array<{ text: string }>).map((annotation) => annotation.text).sort();
+  };
+  assert.deepEqual(await texts("tags=env:staging"), ["to staging"]);
+  assert.deepEqual(await texts("tags=env"), ["to production", "to staging"]);
+  assert.deepEqual(await texts("tags=env:missing"), []);
+  assert.deepEqual(await texts("tags=formula"), []);
+
+  const found = await app.inject({ method: "GET", url: "/api/annotations/tags?tag=PROD", headers });
+  assert.deepEqual(found.json().result.tags, [{ tag: "env:production", count: 1 }]);
+});

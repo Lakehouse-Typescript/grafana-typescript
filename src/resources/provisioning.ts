@@ -532,7 +532,6 @@ export function registerProvisioningDiscovery(
         ]),
     });
     app.get(path, discovery);
-    app.get(`${path}/`, discovery);
   }
 }
 

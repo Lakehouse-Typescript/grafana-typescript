@@ -4,8 +4,11 @@ import { dirname, resolve } from "node:path";
 
 import type { HealthDatabase } from "./database.js";
 
+const MAX_CACHED_STATEMENTS = 500;
+
 export class SqliteDatabase implements HealthDatabase {
   private readonly connection: Database.Database;
+  private readonly statements = new Map<string, Database.Statement<unknown[]>>();
 
   constructor(path: string) {
     if (path !== ":memory:") {
@@ -30,25 +33,39 @@ export class SqliteDatabase implements HealthDatabase {
   }
 
   run(sql: string, ...parameters: unknown[]): Database.RunResult {
-    const statement = this.connection.prepare(sql) as Database.Statement<unknown[]>;
-    return statement.run(...parameters);
+    return this.prepare(sql).run(...parameters);
   }
 
   get<Row>(sql: string, ...parameters: unknown[]): Row | undefined {
-    const statement = this.connection.prepare(sql) as Database.Statement<unknown[], Row>;
-    return statement.get(...parameters);
+    return this.prepare(sql).get(...parameters) as Row | undefined;
   }
 
   all<Row>(sql: string, ...parameters: unknown[]): Row[] {
-    const statement = this.connection.prepare(sql) as Database.Statement<unknown[], Row>;
-    return statement.all(...parameters);
+    return this.prepare(sql).all(...parameters) as Row[];
   }
 
   transaction<Result>(callback: () => Result): Result {
     return this.connection.transaction(callback)();
   }
 
+  /** Reuses compiled statements, since most requests repeat the same few queries. */
+  private prepare(sql: string): Database.Statement<unknown[]> {
+    const cached = this.statements.get(sql);
+    if (cached) {
+      this.statements.delete(sql);
+      this.statements.set(sql, cached);
+      return cached;
+    }
+    const statement = this.connection.prepare<unknown[]>(sql);
+    this.statements.set(sql, statement);
+    if (this.statements.size > MAX_CACHED_STATEMENTS) {
+      this.statements.delete(this.statements.keys().next().value!);
+    }
+    return statement;
+  }
+
   close(): void {
+    this.statements.clear();
     if (this.connection.open) {
       this.connection.close();
     }

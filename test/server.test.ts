@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,7 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { SqliteDatabase } from "../src/database/sqlite-database.js";
-import { startGrafanaServer } from "../src/main.js";
+import { startGrafanaServer } from "../src/server.js";
 
 test("closes SQLite and preserves the startup error when store initialization fails", async () => {
   const originalClose = SqliteDatabase.prototype.close;
@@ -202,4 +203,27 @@ test("serves the health API over HTTP with persistent SQLite storage", async (co
   });
   assert.equal(folderResponse.status, 201);
   assert.equal((await folderResponse.json() as { metadata: { name: string } }).metadata.name, "http-check");
+});
+
+test("describes itself on the command line without starting a server", async () => {
+  const runCli = async (...args: string[]) => {
+    const child = spawn(process.execPath, ["--import", "tsx", "src/main.ts", ...args], {
+      env: { ...process.env, GRAFANA_TYPESCRIPT_DATABASE_PATH: "/nonexistent/grafana.db" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    const [code] = await once(child, "close");
+    return { code, stdout, stderr };
+  };
+  const packageVersion = (JSON.parse(readFileSync("package.json", "utf8")) as { version: string }).version;
+
+  const [help, version, unknown] = await Promise.all([runCli("--help"), runCli("-v"), runCli("--prot", "80")]);
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /^Usage: grafana-typescript/);
+  assert.deepEqual(version, { code: 0, stdout: `${packageVersion}\n`, stderr: "" });
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.stderr, /--prot/);
 });

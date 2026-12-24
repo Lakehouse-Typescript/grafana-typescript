@@ -1,6 +1,5 @@
-import { Worker } from "node:worker_threads";
-
 import type { DataFrame } from "../datasources/query.js";
+import { runInSqlProcess } from "./alerting-sql-process.js";
 
 export interface AlertSqlSeries {
   labels: Record<string, string>;
@@ -354,43 +353,46 @@ const mysqlDateUnits = new Set([
   "HOUR_MINUTE", "DAY_MICROSECOND", "DAY_SECOND", "DAY_MINUTE", "DAY_HOUR", "YEAR_MONTH",
 ]);
 
+const mysqlRewrittenDateFunctions = new Set(["adddate", "date_add", "date_sub", "extract", "get_format", "subdate", "timestampadd", "timestampdiff"]);
+
+// Arguments are normalized only once the call is known to be rewritten. The caller scans the body of every other call
+// itself, so normalizing it here too would double the work at each nesting level.
 function rewriteMySqlDateFunction(name: string, body: string): string | undefined {
-  const expressions = splitSqlExpressions(body);
-  const normalizedExpressions = expressions.map(normalizeMySqlDateSyntax);
   if (name === "extract") {
     const fromWord = sqlWordsAtTopLevel(body).find((word) => word.value === "from");
     if (!fromWord) return undefined;
     const unit = body.slice(0, fromWord.start).trim().toUpperCase();
-    const expression = normalizeMySqlDateSyntax(body.slice(fromWord.end).trim());
+    const expression = body.slice(fromWord.end).trim();
     if (!mysqlDateUnits.has(unit) || !expression) return undefined;
-    return `_grafana_extract(${sqlStringLiteral(unit)}, ${expression})`;
+    return `_grafana_extract(${sqlStringLiteral(unit)}, ${normalizeMySqlDateSyntax(expression)})`;
   }
-  if ((name === "timestampadd" || name === "timestampdiff") && normalizedExpressions.length === 3) {
+  const expressions = splitSqlExpressions(body);
+  if ((name === "timestampadd" || name === "timestampdiff") && expressions.length === 3) {
+    const normalizedExpressions = expressions.map(normalizeMySqlDateSyntax);
     const unitExpression = normalizedExpressions[0]!;
     const unit = /^[A-Za-z][A-Za-z0-9_]*$/.test(unitExpression) ? sqlStringLiteral(unitExpression.toUpperCase()) : unitExpression;
     return `${name}(${unit}, ${normalizedExpressions.slice(1).join(", ")})`;
   }
-  if (name === "get_format" && normalizedExpressions.length === 2) {
-    const typeExpression = normalizedExpressions[0]!;
+  if (name === "get_format" && expressions.length === 2) {
+    const [typeExpression, styleExpression] = expressions.map(normalizeMySqlDateSyntax) as [string, string];
     const type = /^[A-Za-z][A-Za-z0-9_]*$/.test(typeExpression) ? sqlStringLiteral(typeExpression.toUpperCase()) : typeExpression;
-    return `get_format(${type}, ${normalizedExpressions[1]})`;
+    return `get_format(${type}, ${styleExpression})`;
   }
-  if (["date_add", "date_sub", "adddate", "subdate"].includes(name) && normalizedExpressions.length === 2) {
-    const second = expressions[1] ?? "";
+  if (["date_add", "date_sub", "adddate", "subdate"].includes(name) && expressions.length === 2) {
+    const [first, second] = expressions as [string, string];
+    const sign = name === "date_sub" || name === "subdate" ? -1 : 1;
     const words = sqlWordsAtTopLevel(second);
     const intervalWord = words.find((word) => word.value === "interval" && word.start === skipSqlTrivia(second, 0));
     if (intervalWord) {
       const unitWord = words.at(-1);
       const unit = unitWord?.value.toUpperCase();
       if (!unitWord || !unit || !mysqlDateUnits.has(unit)) return undefined;
-      const intervalExpression = normalizeMySqlDateSyntax(second.slice(intervalWord.end, unitWord.start).trim());
+      const intervalExpression = second.slice(intervalWord.end, unitWord.start).trim();
       if (!intervalExpression) return undefined;
-      const sign = name === "date_sub" || name === "subdate" ? -1 : 1;
-      return `_grafana_date_add(${normalizedExpressions[0]}, ${intervalExpression}, ${sqlStringLiteral(unit)}, ${sign})`;
+      return `_grafana_date_add(${normalizeMySqlDateSyntax(first)}, ${normalizeMySqlDateSyntax(intervalExpression)}, ${sqlStringLiteral(unit)}, ${sign})`;
     }
     if (name === "adddate" || name === "subdate") {
-      const sign = name === "subdate" ? -1 : 1;
-      return `_grafana_date_add_days(${normalizedExpressions[0]}, ${normalizedExpressions[1]}, ${sign})`;
+      return `_grafana_date_add_days(${normalizeMySqlDateSyntax(first)}, ${normalizeMySqlDateSyntax(second)}, ${sign})`;
     }
   }
   return undefined;
@@ -1458,7 +1460,7 @@ function normalizeMySqlDateSyntax(query: string): string {
         continue;
       }
     }
-    if (query[openIndex] !== "(") continue;
+    if (query[openIndex] !== "(" || !mysqlRewrittenDateFunctions.has(name)) continue;
     const closeIndex = findSqlClosingParenthesis(query, openIndex);
     if (closeIndex < 0) continue;
     const body = query.slice(openIndex + 1, closeIndex);
@@ -1470,6 +1472,285 @@ function normalizeMySqlDateSyntax(query: string): string {
   }
   const normalized = copiedUntil === 0 ? query : output + query.slice(copiedUntil);
   return normalizeMySqlIntervalArithmetic(normalized);
+}
+
+// Words after which an expression starts.
+const sqlExpressionLeadWords = new Set([
+  "select", "distinct", "all", "where", "and", "or", "xor", "not", "on", "when", "then", "else", "case", "having", "by", "between",
+  "limit", "offset", "interval", "separator",
+]);
+
+// Words that are neither a column nor, unless listed below, the name of a function.
+const sqlReservedWords = new Set([
+  ...sqlExpressionLeadWords, "any", "as", "asc", "binary", "collate", "cross", "desc", "div", "end", "escape", "except", "exists", "filter",
+  "from", "group", "in", "inner", "intersect", "is", "join", "left", "like", "mod", "natural", "order", "outer", "over", "partition",
+  "regexp", "right", "rlike", "some", "union", "using", "values", "window", "with",
+]);
+const sqlReservedFunctionNames = new Set(["left", "right", "mod"]);
+
+const sqlArithmeticOperators = new Set(["+", "-", "*", "/", "%"]);
+const sqlComparisonOperators = new Set(["=", "<", ">", "<=", ">=", "!=", "<>"]);
+
+const mysqlTemporalFunctions = new Set([
+  "adddate", "curdate", "current_date", "current_timestamp", "date", "date_add", "date_sub", "from_days", "from_unixtime", "last_day", "now",
+  "str_to_date", "subdate", "timestamp", "timestampadd",
+]);
+
+function sqlTokensTouch(left: SqlToken | undefined, right: SqlToken | undefined): boolean {
+  return left !== undefined && right !== undefined && left.end === right.start;
+}
+
+function isSqlComparison(tokens: SqlToken[], index: number): boolean {
+  if (!sqlComparisonOperators.has(tokens[index]?.value ?? "") || tokens[index]!.type !== "symbol") return false;
+  // `->`, `->>`, `<<`, `>>`, `<=>`, `==` and `:=` arrive as several symbols.
+  const isPart = (token: SqlToken | undefined) => token?.type === "symbol" && /^[-<>=!:]+$/.test(token.value);
+  const previous = tokens[index - 1];
+  const next = tokens[index + 1];
+  return !(sqlTokensTouch(previous, tokens[index]) && isPart(previous)) && !(sqlTokensTouch(tokens[index], next) && isPart(next) && next!.value !== "-");
+}
+
+function isSqlOperandEnd(token: SqlToken | undefined): boolean {
+  if (!token) return false;
+  if (token.type === "symbol") return token.value === ")";
+  return token.type !== "word" || !sqlReservedWords.has(token.value) || token.value === "end";
+}
+
+function isSqlUnaryOperator(tokens: SqlToken[], index: number): boolean {
+  const token = tokens[index];
+  return token?.type === "symbol" && ["-", "+", "~", "!"].includes(token.value) && !isSqlOperandEnd(tokens[index - 1]);
+}
+
+function isSqlNameOrLiteral(token: SqlToken | undefined): boolean {
+  return token !== undefined && token.type !== "symbol" && !(token.type === "word" && sqlReservedWords.has(token.value));
+}
+
+function isSqlFunctionName(token: SqlToken | undefined): boolean {
+  return token?.type === "word" && (!sqlReservedWords.has(token.value) || sqlReservedFunctionNames.has(token.value));
+}
+
+/** The first token of the literal, column, call or parenthesized expression that ends at `end`. */
+function sqlOperandStart(tokens: SqlToken[], end: number): number | undefined {
+  const token = tokens[end];
+  if (token?.value === ")") {
+    const open = token.matchingIndex;
+    if (open === undefined) return undefined;
+    const previous = tokens[open - 1];
+    if (isSqlFunctionName(previous)) return tokens[open - 2]?.value === "." ? undefined : open - 1;
+    return previous === undefined || previous.type === "symbol" || (previous.type === "word" && sqlExpressionLeadWords.has(previous.value)) ? open : undefined;
+  }
+  if (!isSqlNameOrLiteral(token)) return undefined;
+  let start = end;
+  while (tokens[start - 1]?.value === ".") {
+    const qualifier = tokens[start - 2];
+    if (token!.type === "number" && !sqlTokensTouch(qualifier, tokens[start - 1])) return start - 1;
+    if (!isSqlNameOrLiteral(qualifier) || qualifier!.type === "number") return undefined;
+    start -= 2;
+  }
+  return start;
+}
+
+/** The last token of the literal, column, call or parenthesized expression that starts at `start`. */
+function sqlOperandEnd(tokens: SqlToken[], start: number): number | undefined {
+  const token = tokens[start];
+  let end: number;
+  if (token?.value === "(") {
+    if (token.matchingIndex === undefined) return undefined;
+    end = token.matchingIndex;
+  } else if (isSqlFunctionName(token) && tokens[start + 1]?.value === "(") {
+    if (tokens[start + 1]!.matchingIndex === undefined) return undefined;
+    end = tokens[start + 1]!.matchingIndex!;
+  } else if (token?.value === "." && tokens[start + 1]?.type === "number") {
+    end = start + 1;
+  } else {
+    if (!isSqlNameOrLiteral(token)) return undefined;
+    end = start;
+    while (tokens[end + 1]?.value === ".") {
+      if (!isSqlNameOrLiteral(tokens[end + 2])) return undefined;
+      end += 2;
+    }
+  }
+  const next = tokens[end + 1];
+  // These bind tighter than arithmetic, so the operand does not end here.
+  const continues = next !== undefined && (
+    ["(", "[", "^", ":"].includes(next.value) || ["collate", "over", "filter"].includes(next.value) || next.type === "quoted" ||
+    (next.value === "-" && sqlTokensTouch(next, tokens[end + 2]) && tokens[end + 2]!.value === ">") ||
+    (tokens[end]!.type === "number" && next.type === "word" && sqlTokensTouch(tokens[end], next))
+  );
+  return continues ? undefined : end;
+}
+
+/** Whether these tokens are only numbers, combined by arithmetic. */
+function isSqlNumericConstant(tokens: SqlToken[], start: number, end: number): boolean {
+  let hasNumber = false;
+  for (let index = start; index <= end; index += 1) {
+    const token = tokens[index]!;
+    if (token.type === "number") hasNumber = true;
+    else if (token.type !== "symbol" || !(sqlArithmeticOperators.has(token.value) || ["(", ")", "."].includes(token.value))) return false;
+  }
+  return hasNumber;
+}
+
+function sqlNumericConstantAfter(tokens: SqlToken[], start: number): number | undefined {
+  let index = start;
+  while (isSqlUnaryOperator(tokens, index) && tokens[index]!.value !== "!") index += 1;
+  const end = sqlOperandEnd(tokens, index);
+  return end !== undefined && isSqlNumericConstant(tokens, index, end) ? end : undefined;
+}
+
+function isSqlNumericConstantBefore(tokens: SqlToken[], end: number): boolean {
+  const start = sqlOperandStart(tokens, end);
+  if (start === undefined || !isSqlNumericConstant(tokens, start, end)) return false;
+  // In `document -> 1` the number is an array index.
+  return tokens[start - 1]?.value !== ">" || isSqlComparison(tokens, start - 1);
+}
+
+/**
+ * Gives operators their MySQL meaning where SQLite's differs: `/` divides integers exactly, `%` keeps fractions, `||` is OR,
+ * a number compares with text as a number, and `\` escapes LIKE wildcards. An operand this cannot delimit keeps its SQL.
+ */
+function normalizeMySqlOperators(query: string, tables: SqlTable[]): string {
+  const tokens = sqlTokens(query);
+  const before = new Map<number, string>();
+  const replaced = new Map<number, string>();
+  const after = new Map<number, string>();
+  const wrap = (start: number, end: number, prefix: string, suffix: string) => {
+    before.set(start, prefix + (before.get(start) ?? ""));
+    after.set(end, (after.get(end) ?? "") + suffix);
+  };
+  const columnTypes = new Map<string, Set<SqlColumn["type"]>>();
+  for (const column of tables.flatMap((table) => table.columns)) {
+    const name = column.name.toLowerCase();
+    columnTypes.set(name, (columnTypes.get(name) ?? new Set()).add(column.type));
+  }
+  const typesOf = (token: SqlToken) => columnTypes.get(sqlIdentifierValue(token)?.toLowerCase() ?? "");
+  const isTimeColumn = (start: number, end: number) => !["(", ")"].includes(tokens[end]!.value) && tokens[start]!.type !== "number" && typesOf(tokens[end]!)?.has("time") === true;
+
+  // `%` binds like `*` and `/`, from left to right, so its left operand is everything before it at that level.
+  // Each `%` remembers where that starts, or a long chain would be walked again for every one of them.
+  const productStarts = new Map<number, number | undefined>();
+  const productStart = (index: number): number | undefined => {
+    let start = sqlOperandStart(tokens, index - 1);
+    while (start !== undefined) {
+      while (isSqlUnaryOperator(tokens, start - 1)) start -= 1;
+      if (productStarts.has(start - 1)) return productStarts.get(start - 1);
+      if (!["*", "/", "%"].includes(tokens[start - 1]?.value ?? "") || !isSqlOperandEnd(tokens[start - 2])) break;
+      start = sqlOperandStart(tokens, start - 2);
+    }
+    const lead = start === undefined ? undefined : tokens[start - 1];
+    if (!lead) return start;
+    const leadIsArrow = lead.value === ">" && !isSqlComparison(tokens, start! - 1);
+    const startsOperand = lead.type === "symbol" ? !leadIsArrow && ![".", ")", "^", ":", "@"].includes(lead.value) : sqlExpressionLeadWords.has(lead.value);
+    return startsOperand ? start : undefined;
+  };
+  const rewriteRemainder = (index: number) => {
+    const start = productStart(index);
+    productStarts.set(index, start);
+    if (start === undefined) return;
+    let end: number | undefined = index + 1;
+    while (isSqlUnaryOperator(tokens, end)) end += 1;
+    end = sqlOperandEnd(tokens, end);
+    if (end === undefined) return;
+    wrap(start, end, "_grafana_mod(", ")");
+    replaced.set(index, ",");
+  };
+
+  // `+ 0` is how MySQL itself converts text to a number: it reads the leading digits, and text without any is 0.
+  const compareAsNumber = (start: number, end: number, constant: string) => {
+    const operand = tokens[start]!;
+    if (start === end && operand.type === "number") return;
+    if (isTimeColumn(start, end)) return;
+    if (tokens[end]!.value !== ")") {
+      const types = typesOf(tokens[end]!);
+      if (types?.size === 1 && types.has("number")) return;
+    }
+    const isTemporal = tokens.slice(start, end + 1).some((token) => typesOf(token)?.has("time") || mysqlTemporalFunctions.has(token.value));
+    if (isTemporal && /^\d{8}(?:\d{6})?$/.test(constant)) return;
+    wrap(start, end, "(", " + 0)");
+  };
+  const comparedOperandBefore = (index: number): [number, number] | undefined => {
+    const start = sqlOperandStart(tokens, index);
+    if (start === undefined) return undefined;
+    const lead = tokens[start - 1];
+    const startsExpression = lead === undefined || ["(", ",", "||", "&&"].includes(lead.value) || (lead.type === "word" && sqlExpressionLeadWords.has(lead.value) && lead.value !== "interval");
+    return startsExpression ? [start, index] : undefined;
+  };
+  const comparedOperandAfter = (index: number): [number, number] | undefined => {
+    const end = sqlOperandEnd(tokens, index);
+    return end === undefined || sqlArithmeticOperators.has(tokens[end + 1]?.value ?? "") ? undefined : [index, end];
+  };
+  const constantText = (start: number, end: number) => query.slice(tokens[start]!.start, tokens[end]!.end);
+  // Time columns hold `YYYY-MM-DD HH:MM:SS`, so a literal in ISO 8601 form has to be written the same way.
+  const rewriteTimeLiteral = (index: number) => {
+    const token = tokens[index];
+    if (token?.type !== "quoted" || !/^'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?'$/.test(token.text)) return;
+    const literal = token.text.slice(1, -1);
+    const time = new Date(/(?:Z|[+-]\d{2}:\d{2})$/.test(literal) ? literal : `${literal}Z`);
+    if (Number.isFinite(time.getTime())) replaced.set(index, sqlStringLiteral(sqlDateTime(time)));
+  };
+  const rewriteComparison = (index: number) => {
+    const left = comparedOperandBefore(index - 1);
+    const right = comparedOperandAfter(index + 1);
+    if (left && isTimeColumn(...left)) rewriteTimeLiteral(index + 1);
+    if (right && isTimeColumn(...right)) rewriteTimeLiteral(index - 1);
+    const constantEnd = sqlNumericConstantAfter(tokens, index + 1);
+    if (constantEnd !== undefined) {
+      if (left && !isSqlNumericConstantBefore(tokens, index - 1)) compareAsNumber(...left, constantText(index + 1, constantEnd));
+    } else if (right && isSqlNumericConstantBefore(tokens, index - 1)) {
+      compareAsNumber(...right, constantText(sqlOperandStart(tokens, index - 1)!, index - 1));
+    }
+  };
+  const rewriteBetween = (index: number) => {
+    const left = comparedOperandBefore(tokens[index - 1]?.value === "not" ? index - 2 : index - 1);
+    if (!left) return;
+    if (isTimeColumn(...left)) {
+      rewriteTimeLiteral(index + 1);
+      if (tokens[index + 2]?.value === "and") rewriteTimeLiteral(index + 3);
+      return;
+    }
+    const lowEnd = sqlNumericConstantAfter(tokens, index + 1);
+    if (lowEnd === undefined || tokens[lowEnd + 1]?.value !== "and" || sqlNumericConstantAfter(tokens, lowEnd + 2) === undefined) return;
+    compareAsNumber(...left, constantText(index + 1, lowEnd));
+  };
+  const rewriteIn = (index: number) => {
+    const close = tokens[index + 1]?.value === "(" ? tokens[index + 1]!.matchingIndex : undefined;
+    const left = comparedOperandBefore(tokens[index - 1]?.value === "not" ? index - 2 : index - 1);
+    if (close === undefined || !left) return;
+    let start = index + 2;
+    for (let end = start; end <= close; end += 1) {
+      if (end !== close && !(tokens[end]!.value === "," && tokens[end]!.depth === tokens[index + 1]!.depth + 1)) continue;
+      if (start === end || !isSqlNumericConstant(tokens, start, end - 1)) return;
+      start = end + 1;
+    }
+    compareAsNumber(...left, constantText(index + 2, index + 2));
+  };
+  const rewriteLike = (index: number) => {
+    const end = sqlOperandEnd(tokens, index + 1);
+    if (end === undefined || tokens[end + 1]?.value === "escape") return;
+    const pattern = tokens[index + 1]!;
+    if (end === index + 1 && (pattern.type === "number" || (pattern.text.startsWith("'") && !pattern.text.includes("\\")))) return;
+    after.set(end, `${after.get(end) ?? ""} ESCAPE char(92)`);
+  };
+
+  for (const [index, token] of tokens.entries()) {
+    if (token.type === "symbol") {
+      if (token.value === "/") replaced.set(index, " * 1.0 /");
+      else if (token.value === "||") replaced.set(index, " OR ");
+      else if (token.value === "%") rewriteRemainder(index);
+      else if (isSqlComparison(tokens, index)) rewriteComparison(index);
+    } else if (token.type === "word") {
+      if (token.value === "between") rewriteBetween(index);
+      else if (token.value === "in") rewriteIn(index);
+      else if (token.value === "like") rewriteLike(index);
+    }
+  }
+  if (before.size === 0 && replaced.size === 0 && after.size === 0) return query;
+  let output = "";
+  let copiedUntil = 0;
+  for (const [index, token] of tokens.entries()) {
+    output += query.slice(copiedUntil, token.start) + (before.get(index) ?? "") + (replaced.get(index) ?? token.text) + (after.get(index) ?? "");
+    copiedUntil = token.end;
+  }
+  return output + query.slice(copiedUntil);
 }
 
 const sqlDateHelperSource = String.raw`
@@ -1568,7 +1849,7 @@ const sqlDateHelperSource = String.raw`
     const mysqlWeekStart = (year, mode) => {
       const monday = (mode & 1) === 1;
       const firstWeekday = monday ? 1 : 0;
-      const isoLike = [1, 3, 4, 6, 7].includes(mode);
+      const isoLike = [1, 3, 4, 6].includes(mode);
       const jan1 = mysqlDayOrdinal({ year, month: 1, day: 1 });
       if (isoLike) {
         const jan4 = mysqlDayOrdinal({ year, month: 1, day: 4 });
@@ -1590,11 +1871,9 @@ const sqlDateHelperSource = String.raw`
           weekYear -= 1;
           week = Math.floor((day - mysqlWeekStart(weekYear, mode)) / 7) + 1;
         } else week = 0;
-      } else if (day >= nextYearStart) {
-        if (includeWeekYear || (mode & 2) !== 0) {
-          weekYear += 1;
-          week = 1;
-        } else week = 0;
+      } else if (day >= nextYearStart && (includeWeekYear || (mode & 2) !== 0)) {
+        weekYear += 1;
+        week = 1;
       } else week = Math.floor((day - thisYearStart) / 7) + 1;
       return { week, year: weekYear };
     };
@@ -1624,7 +1903,7 @@ const sqlDateHelperSource = String.raw`
         M: mysqlMonths[Math.max(0, parts.month - 1)] ?? "", m: mysqlPad(parts.month), p: parts.hour < 12 ? "AM" : "PM",
         r: mysqlPad(hour12) + ":" + mysqlPad(parts.minute) + ":" + mysqlPad(parts.second) + " " + (parts.hour < 12 ? "AM" : "PM"),
         S: mysqlPad(parts.second), s: mysqlPad(parts.second), T: mysqlPad(parts.hour) + ":" + mysqlPad(parts.minute) + ":" + mysqlPad(parts.second),
-        U: mysqlPad(week0.week), u: mysqlPad(week1.week), V: mysqlPad(week2.week), v: mysqlPad(week3.week),
+        U: mysqlPad(week0), u: mysqlPad(week1), V: mysqlPad(week2.week), v: mysqlPad(week3.week),
         W: mysqlWeekdays[weekday], w: String(weekday), X: mysqlPad(week2.year, 4), x: mysqlPad(week3.year, 4),
         Y: mysqlPad(parts.year, 4), y: mysqlPad(mysqlTwoDigitYear(parts.year)), "%": "%",
       };
@@ -2514,7 +2793,7 @@ const sqlWorkerSource = `
         }
         if (typeof source === "string") {
           const candidates = source === "" ? [] : source.split(",");
-          const selected = new Set<string>();
+          const selected = new Set();
           let allMembersMatch = true;
           for (const candidate of candidates) {
             const member = findMember(candidate);
@@ -2651,8 +2930,23 @@ const sqlWorkerSource = `
       result: (state) => state.length === 0 ? null : state.map((item) => item[0]).join(state[0][1]),
     });
     database.function("reverse", { deterministic: true }, (value) => value == null ? null : [...String(value)].reverse().join(""));
-    database.function("left", { deterministic: true }, (value, count) => value == null || count == null ? null : [...String(value)].slice(0, Number(count)).join(""));
-    database.function("right", { deterministic: true }, (value, count) => value == null || count == null ? null : [...String(value)].slice(-Number(count)).join(""));
+    const mysqlNumber = (value) => {
+      if (typeof value !== "string") return Buffer.isBuffer(value) ? mysqlNumber(value.toString("utf8")) : Number(value);
+      return Number(/^\\s*([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)/.exec(value)?.[1] ?? 0);
+    };
+    database.function("_grafana_mod", { deterministic: true }, (dividend, divisor) => {
+      if (dividend == null || divisor == null) return null;
+      const remainder = mysqlNumber(dividend) % mysqlNumber(divisor);
+      if (Number.isNaN(remainder)) return null;
+      return Number.isSafeInteger(remainder) ? sqliteInteger(remainder) : remainder;
+    });
+    const characterCount = (count) => Math.max(0, Math.trunc(Number(count)) || 0);
+    database.function("left", { deterministic: true }, (value, count) => value == null || count == null ? null : [...String(value)].slice(0, characterCount(count)).join(""));
+    database.function("right", { deterministic: true }, (value, count) => {
+      if (value == null || count == null) return null;
+      const characters = [...String(value)];
+      return characters.slice(Math.max(0, characters.length - characterCount(count))).join("");
+    });
     database.function("repeat", { deterministic: true }, (value, count) => value == null || count == null ? null : String(value).repeat(Math.max(0, Math.min(100000, Number(count)))));
     database.function("substring_index", { deterministic: true }, (value, delimiter, count) => {
       if (value == null || delimiter == null || count == null) return null;
@@ -2756,7 +3050,7 @@ const sqlWorkerSource = `
       let result = "";
       do {
         const digit = Number(remaining % BigInt(toBase));
-        result = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[digit]! + result;
+        result = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[digit] + result;
         remaining /= BigInt(toBase);
       } while (remaining > 0n);
       return negative ? "-" + result : result;
@@ -3334,23 +3628,29 @@ function safeLabelRecord(value: unknown): Record<string, string> {
   return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
 }
 
+// MySQL's DATETIME text, which is also what the date functions return: queries compare these values as text.
+function sqlDateTime(time: Date): string {
+  const [date, clock] = time.toISOString().split("T") as [string, string];
+  return `${date} ${clock.replace(/(?:\.0*|(\.\d*?)0*)Z$/, "$1")}`;
+}
+
 function normalizedSqlValue(value: unknown, type: SqlColumn["type"]): unknown {
   if (value === null || value === undefined) return null;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) return null;
     if (type === "time") {
       const time = new Date(value);
-      return Number.isFinite(time.getTime()) ? time.toISOString() : null;
+      return Number.isFinite(time.getTime()) ? sqlDateTime(time) : null;
     }
     return value;
   }
   if (typeof value === "bigint") return value;
   if (typeof value === "boolean") return value ? 1 : 0;
-  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? sqlDateTime(value) : null;
   if (typeof value === "string") {
     if (type === "time") {
       const time = Date.parse(value);
-      return Number.isFinite(time) ? new Date(time).toISOString() : value;
+      return Number.isFinite(time) ? sqlDateTime(new Date(time)) : value;
     }
     return value;
   }
@@ -3530,8 +3830,10 @@ function sqlRowsToSeries(columns: Array<{ name: string; type: string | null }>, 
     if (seenColumnNames.has(key)) throw new TypeError(`SQL alert column ${column.name} is duplicated`);
     seenColumnNames.add(key);
   }
-  const valueIndexes = types.flatMap((type, index) => type === "number" ? [index] : []);
-  if (valueIndexes.length !== 1) {
+  // SQLite reports no type for a computed column without values, such as AVG over no rows; that is a missing number.
+  const valueType = types.includes("number") || !types.includes("null") ? "number" : "null";
+  const valueIndexes = types.flatMap((type, index) => type === valueType ? [index] : []);
+  if (valueIndexes.length !== 1 && valueType === "number") {
     throw new TypeError("SQL alert expressions must return exactly one numeric column");
   }
   const valueIndex = valueIndexes[0]!;
@@ -3550,9 +3852,8 @@ function sqlRowsToSeries(columns: Array<{ name: string; type: string | null }>, 
 }
 
 async function runSqlWorker(query: string, tables: SqlTable[], limits: AlertSqlLimits, signal: AbortSignal): Promise<SqlWorkerResult> {
-  if (signal.aborted) signal.throwIfAborted();
-  const worker = new Worker(sqlWorkerSource, {
-    eval: true,
+  const result = await runInSqlProcess<SqlWorkerResult>({
+    source: sqlWorkerSource,
     resourceLimits: { maxOldGenerationSizeMb: 128 },
     workerData: {
       query,
@@ -3560,47 +3861,13 @@ async function runSqlWorker(query: string, tables: SqlTable[], limits: AlertSqlL
       maxOutputCells: limits.maxOutputCells,
       sqliteModuleUrl: import.meta.resolve("better-sqlite3"),
     },
-  });
-  return await new Promise<SqlWorkerResult>((resolve, reject) => {
-    let finished = false;
-    let timeout: NodeJS.Timeout | undefined;
-    const cleanup = () => {
-      if (timeout) clearTimeout(timeout);
-      signal.removeEventListener("abort", abort);
-      worker.removeAllListeners();
-    };
-    const finish = (callback: () => void) => {
-      if (finished) return;
-      finished = true;
-      cleanup();
-      callback();
-    };
-    if (limits.timeoutMs > 0) {
-      timeout = setTimeout(() => {
-        void worker.terminate();
-        finish(() => reject(new TypeError(`SQL expression exceeded its ${limits.timeoutMs} ms execution timeout`)));
-      }, limits.timeoutMs);
-    }
-    const abort = () => {
-      void worker.terminate();
-      finish(() => reject(signal.reason instanceof Error ? signal.reason : new Error("SQL expression evaluation was aborted")));
-    };
-    signal.addEventListener("abort", abort, { once: true });
-    worker.on("message", (result: SqlWorkerResult) => {
-      finish(() => {
-        if (result.error) {
-          reject(new TypeError(result.error));
-        } else {
-          resolve(result);
-        }
-      });
-    });
-    worker.on("error", (error) => finish(() => reject(error)));
-    worker.on("exit", (code) => {
-      if (code !== 0) finish(() => reject(new Error(`SQL expression worker exited with code ${code}`)));
-    });
-  });
+  }, limits.timeoutMs, signal);
+  if (result.error) throw new TypeError(result.error);
+  return result;
 }
+
+// Each level is scanned again by the rewrites above, on the main thread.
+const maximumSqlNestingDepth = 200;
 
 export async function evaluateAlertingSql(
   query: string,
@@ -3612,15 +3879,26 @@ export async function evaluateAlertingSql(
   if (limits.maxQueryLength > 0 && query.length > limits.maxQueryLength) {
     throw new TypeError(`SQL expression exceeds the maximum query length (${limits.maxQueryLength})`);
   }
+  if (sqlTokens(query).some(({ depth }) => depth > maximumSqlNestingDepth)) {
+    throw new TypeError(`SQL expression nests parentheses deeper than ${maximumSqlNestingDepth} levels`);
+  }
   const tables = buildSqlTables(frameGroups, limits.maxInputCells);
-  let normalizedQuery = normalizeMySqlJsonTable(query, tables);
+  let normalizedQuery = normalizeMySqlJsonTable(normalizeMySqlOperators(query, tables), tables);
   normalizedQuery = normalizeMySqlConvertSyntax(normalizedQuery);
   normalizedQuery = normalizeMySqlCastSyntax(normalizedQuery);
   normalizedQuery = normalizeMySqlDateSyntax(normalizedQuery);
   normalizedQuery = normalizeMySqlGroupConcat(normalizedQuery);
   normalizedQuery = normalizeMySqlPosition(normalizedQuery);
   normalizedQuery = normalizeMySqlRand(normalizedQuery);
-  const result = await runSqlWorker(normalizedQuery, tables, limits, signal);
+  let result: SqlWorkerResult;
+  try {
+    result = await runSqlWorker(normalizedQuery, tables, limits, signal);
+  } catch (error) {
+    const missingTable = error instanceof Error ? /^no such table: (.+)$/.exec(error.message)?.[1]?.toLowerCase() : undefined;
+    // A query without frames has no columns to build a table from, so using it means there is no data.
+    if ([...frameGroups.keys()].some((refId) => refId.toLowerCase() === missingTable)) return { series: [], warnings: [] };
+    throw error;
+  }
   const columns = result.columns ?? [];
   const rows = result.rows ?? [];
   const warnings = result.truncated

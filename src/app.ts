@@ -1,6 +1,6 @@
 import cookie from "@fastify/cookie";
 import websocket from "@fastify/websocket";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyServerOptions } from "fastify";
 
 import { DEFAULT_PROVISIONING_MAX_FILE_SIZE_BYTES } from "./config.js";
 import type { GrafanaConfig } from "./config.js";
@@ -11,6 +11,7 @@ import type { HealthResponse } from "./health/health-response.js";
 import { AuthenticationService, type AuthenticatedIdentity } from "./identity/authentication.js";
 import { registerIdentityRoutes } from "./identity/routes.js";
 import { registerTeamRoutes } from "./identity/team-routes.js";
+import { useFirstQueryValues } from "./request-parameters.js";
 import { registerDataSourceRoutes } from "./datasources/routes.js";
 import { createDefaultDataSourceQueryRegistry, type DataSourceQueryRegistry } from "./datasources/query.js";
 import { createDefaultDataSourceHealthRegistry, DataSourceHealthRegistry } from "./datasources/health.js";
@@ -42,7 +43,7 @@ import {
 } from "./resources/dashboard-preferences.js";
 import { registerSnapshotRoutes } from "./resources/snapshots.js";
 import type { ResourceStore } from "./resources/resource-store.js";
-import { effectiveResourcePermission, permissionAllows } from "./resources/permissions.js";
+import { createResourcePermissionResolver, effectiveResourcePermission, permissionAllows } from "./resources/permissions.js";
 import { ReceiverIntegrationTestRegistry } from "./resources/receiver-testing.js";
 import type { GlobalHybridSearchProvider } from "./resources/search.js";
 import { registerApiDiscovery } from "./api-discovery.js";
@@ -72,6 +73,8 @@ import type { HistorianQueryProvider } from "./resources/historian.js";
 import type { ProvisioningActionProvider, ProvisioningQueryProvider } from "./resources/provisioning.js";
 import { provisioningResourceDefinitions, registerProvisioningDiscovery } from "./resources/provisioning.js";
 import { LocalProvisioningActionProvider } from "./resources/local-provisioning.js";
+
+const WEBSOCKET_CLOSE_GRACE_MS = 1_000;
 
 export interface GrafanaAppOptions {
   config: GrafanaConfig;
@@ -106,7 +109,7 @@ export interface GrafanaAppOptions {
   historianQueryProvider?: HistorianQueryProvider;
   provisioningQueryProvider?: ProvisioningQueryProvider;
   provisioningActionProvider?: ProvisioningActionProvider;
-  logger?: boolean;
+  logger?: NonNullable<FastifyServerOptions["logger"]>;
 }
 
 function canLookupOrganizationUsers(
@@ -140,31 +143,47 @@ function canLookupOrganizationUsers(
   )) {
     return true;
   }
-  for (const definition of [folderDefinition, dashboardDefinition]) {
-    const resourcesForKind = resources.list(definition, namespace).items;
-    if (resourcesForKind.some((resource) => permissionAllows(
-      effectiveResourcePermission(
-        resources,
-        teams,
-        identity,
-        definition,
-        folderDefinition,
-        namespace,
-        resource.metadata.name,
-        userTeamIds,
-      ),
-      "admin",
-    ))) {
-      return true;
-    }
-  }
-  return false;
+  const permissionFor = createResourcePermissionResolver(resources, teams, identity, folderDefinition, namespace);
+  return [folderDefinition, dashboardDefinition].some((definition) =>
+    resources.list(definition, namespace).items.some((resource) => permissionAllows(permissionFor(definition, resource), "admin")));
 }
 
 export function createGrafanaApp(options: GrafanaAppOptions): FastifyInstance {
   const { config, database } = options;
-  const app = Fastify({ logger: options.logger ?? false });
-  app.register(websocket, { options: { maxPayload: GRAFANA_LIVE_MESSAGE_SIZE_LIMIT } });
+  const app: FastifyInstance = Fastify({
+    logger: options.logger ?? false,
+    routerOptions: {
+      // Grafana's router treats `/api/org` and `/api/org/` as the same route.
+      ignoreTrailingSlash: true,
+      // Resource names can have 253 characters. The router's own limit of 100 would answer 404 for the longer ones.
+      maxParamLength: 1_024,
+    },
+  });
+  app.addHook("preValidation", useFirstQueryValues);
+  app.setErrorHandler((error, request, reply) => {
+    const statusCode = error instanceof Error && "statusCode" in error ? Number(error.statusCode) : 500;
+    if (statusCode >= 400 && statusCode < 500) {
+      return reply.send(error);
+    }
+    // The message can contain SQL or file paths, so it goes to the log and not to the client.
+    request.log.error({ err: error }, "Request failed");
+    return reply.code(500).send({ statusCode: 500, error: "Internal Server Error", message: "Internal server error" });
+  });
+  app.register(websocket, {
+    options: { maxPayload: GRAFANA_LIVE_MESSAGE_SIZE_LIMIT },
+    preClose(done) {
+      const { clients } = app.websocketServer;
+      for (const client of clients) {
+        client.close(1001, "Server is shutting down");
+      }
+      // Otherwise a client that never answers would hold up the shutdown for 30 seconds.
+      const timeout = setTimeout(() => clients.forEach((client) => client.terminate()), WEBSOCKET_CLOSE_GRACE_MS);
+      app.websocketServer.close(() => {
+        clearTimeout(timeout);
+        done();
+      });
+    },
+  });
   app.addContentTypeParser(
     ["application/yaml", "application/x-yaml", "text/yaml", "text/plain"],
     { parseAs: "string" },
@@ -284,11 +303,11 @@ export function createGrafanaApp(options: GrafanaAppOptions): FastifyInstance {
       database: healthy ? "ok" : "failing",
     };
 
-    const identity = await authentication?.authenticate(
+    const showVersion = !config.anonymous.hideVersion || await authentication?.authenticate(
       request.headers.authorization,
       request.cookies?.[config.auth.loginCookieName],
     );
-    if (!config.anonymous.hideVersion || identity) {
+    if (showVersion) {
       response.version = config.build.version;
       response.commit = config.build.commit;
       if (config.build.enterpriseCommit) {
@@ -460,7 +479,7 @@ export function createGrafanaApp(options: GrafanaAppOptions): FastifyInstance {
   });
   app.addHook("onClose", async () => {
     alertingConfigSyncWorker?.stop();
-    alertRuleEvaluator?.stop();
+    await alertRuleEvaluator?.stop();
     await database.close?.();
   });
 

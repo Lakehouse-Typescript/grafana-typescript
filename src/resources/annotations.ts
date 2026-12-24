@@ -308,10 +308,7 @@ async function authenticateLegacyAnnotationRequest(
   users: UserStore,
   config: GrafanaConfig,
 ): Promise<AuthenticatedIdentity | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    request.cookies?.[config.auth.loginCookieName],
-  );
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     if (config.auth.basicAuthEnabled) reply.header("WWW-Authenticate", 'Basic realm="Grafana"');
     legacyError(reply, 401, "Authentication is required");
@@ -480,11 +477,12 @@ function annotationSpecFromLegacy(
   return spec;
 }
 
+/** Splits a `key:value` tag. A query for just the key matches every value of it. */
 function tagParts(tag: string): { key: string; value: string } {
-  const separator = tag.indexOf("=");
+  const separator = tag.indexOf(":");
   return separator < 0
-    ? { key: tag, value: "" }
-    : { key: tag.slice(0, separator), value: tag.slice(separator + 1) };
+    ? { key: tag.trim(), value: "" }
+    : { key: tag.slice(0, separator).trim(), value: tag.slice(separator + 1).trim() };
 }
 
 function annotationMatchesTags(annotation: ApiResource, tags: string[], matchAny: boolean): boolean {
@@ -831,7 +829,7 @@ export function registerLegacyAnnotationRoutes(
     if (!identity) return reply;
     if (!permissionAllows(rolePermission(identity), "read")) return accessDenied(reply, "read");
     const namespace = identity.user.organizationId === 1 ? "default" : `org-${identity.user.organizationId}`;
-    const prefix = queryString(request.query.tag);
+    const search = queryString(request.query.tag).toLowerCase();
     const limitValue = queryInteger(request.query.limit);
     const limit = limitValue && limitValue > 0 ? limitValue : 100;
     const counts = new Map<string, number>();
@@ -839,7 +837,7 @@ export function registerLegacyAnnotationRoutes(
       if (!canAccessAnnotation(store, teams, identity, namespace, annotation, "read")) continue;
       const tags = Array.isArray(annotation.spec.tags) ? new Set(annotation.spec.tags) : new Set<string>();
       for (const tag of tags) {
-        if (typeof tag === "string" && tag.startsWith(prefix)) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+        if (typeof tag === "string" && tag.toLowerCase().includes(search)) counts.set(tag, (counts.get(tag) ?? 0) + 1);
       }
     }
     const tags = [...counts.entries()].sort(([left], [right]) => left.localeCompare(right)).slice(0, limit)
@@ -907,9 +905,7 @@ export function registerLegacyAnnotationRoutes(
   };
 
   app.get<{ Querystring: AnnotationQuery }>("/api/annotations", listAnnotations);
-  app.get<{ Querystring: AnnotationQuery }>("/api/annotations/", listAnnotations);
   app.post<{ Body: unknown }>("/api/annotations", (request, reply) => createAnnotation(request, reply));
-  app.post<{ Body: unknown }>("/api/annotations/", (request, reply) => createAnnotation(request, reply));
   app.post<{ Body: unknown }>("/api/annotations/graphite", (request, reply) => createAnnotation(request, reply, true));
   app.post<{ Body: unknown }>("/api/annotations/mass-delete", massDelete);
   app.get<{ Querystring: AnnotationQuery }>("/api/annotations/tags", getTags);
@@ -927,10 +923,7 @@ async function authenticateVersionedAnnotationRequest(
   config: GrafanaConfig,
   permission: "read" | "write",
 ): Promise<AuthenticatedIdentity | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    request.cookies?.[config.auth.loginCookieName],
-  );
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     if (config.auth.basicAuthEnabled) reply.header("WWW-Authenticate", 'Basic realm="Grafana"');
     legacyError(reply, 401, "Authentication is required");

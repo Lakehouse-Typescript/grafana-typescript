@@ -22,6 +22,7 @@ test("loads Grafana-compatible development defaults", () => {
     basicAuthEnabled: true,
     disableLogin: false,
     disableLoginForm: false,
+    disableBruteForceLoginProtection: false,
     loginCookieName: "grafana_session",
     secureCookie: false,
     sessionMaximumLifetimeMs: 30 * 24 * 60 * 60 * 1_000,
@@ -138,6 +139,7 @@ test("reads server, build, and anonymous version settings", () => {
     basicAuthEnabled: false,
     disableLogin: true,
     disableLoginForm: true,
+    disableBruteForceLoginProtection: false,
     loginCookieName: "test_session",
     secureCookie: true,
     sessionMaximumLifetimeMs: 30 * 24 * 60 * 60 * 1_000,
@@ -275,4 +277,31 @@ test("validates verification email lifetime settings", () => {
     () => loadConfig({ GRAFANA_TYPESCRIPT_VERIFICATION_EMAIL_MAX_LIFETIME_DURATION: "soon" }),
     /must be a valid duration/,
   );
+});
+
+test("reads on/off settings the way Grafana does and rejects misspelled values", () => {
+  for (const value of ["0", "false", "FALSE", "no", "off", " f "]) {
+    assert.equal(loadConfig({ GRAFANA_TYPESCRIPT_BASIC_AUTH_ENABLED: value }).auth.basicAuthEnabled, false, value);
+    assert.equal(loadConfig({ GRAFANA_TYPESCRIPT_ALLOW_ORG_CREATE: value }).security.allowOrganizationCreation, false, value);
+  }
+  for (const value of ["1", "true", "Yes", "on", "t"]) {
+    assert.equal(loadConfig({ GRAFANA_TYPESCRIPT_DISABLE_LOGIN: value }).auth.disableLogin, true, value);
+  }
+  assert.equal(loadConfig({ GRAFANA_TYPESCRIPT_BASIC_AUTH_ENABLED: "" }).auth.basicAuthEnabled, true);
+  assert.equal(
+    loadConfig({ GRAFANA_TYPESCRIPT_DISABLE_BRUTE_FORCE_LOGIN_PROTECTION: "true" }).auth.disableBruteForceLoginProtection,
+    true,
+  );
+  assert.throws(
+    () => loadConfig({ GRAFANA_TYPESCRIPT_DISABLE_LOGIN: "ture" }),
+    /GRAFANA_TYPESCRIPT_DISABLE_LOGIN must be true or false/,
+  );
+});
+
+test("requires an absolute HTTP root URL", () => {
+  assert.equal(loadConfig({ GRAFANA_TYPESCRIPT_ROOT_URL: " https://grafana.example/base " }).rootUrl, "https://grafana.example/base");
+  assert.equal(loadConfig({ GRAFANA_TYPESCRIPT_ROOT_URL: "" }).rootUrl, undefined);
+  for (const rootUrl of ["grafana.example", "ftp://grafana.example", "/base"]) {
+    assert.throws(() => loadConfig({ GRAFANA_TYPESCRIPT_ROOT_URL: rootUrl }), /must be an absolute HTTP or HTTPS URL/);
+  }
 });

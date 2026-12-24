@@ -228,6 +228,5 @@ export function registerLogsDrilldownDiscovery(app: FastifyInstance): void {
       ]),
     });
     app.get(path, discovery);
-    app.get(`${path}/`, discovery);
   }
 }

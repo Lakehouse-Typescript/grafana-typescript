@@ -666,6 +666,9 @@ export class DataSourceStore {
         throw new DataSourceStoreError(400, "BadRequest", `${field} must be a boolean`, { field });
       }
     }
+    if (input.uid !== undefined && typeof input.uid !== "string") {
+      throw new DataSourceStoreError(400, "BadRequest", "uid must be a string", { field: "uid" });
+    }
     if (input.removeSecureJsonData !== undefined &&
         (!Array.isArray(input.removeSecureJsonData) || input.removeSecureJsonData.some((key) => typeof key !== "string"))) {
       throw new DataSourceStoreError(400, "BadRequest", "removeSecureJsonData must be an array of strings", { field: "removeSecureJsonData" });

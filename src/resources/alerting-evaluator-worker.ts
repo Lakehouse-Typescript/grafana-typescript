@@ -9,6 +9,8 @@ import { ResourceStoreError, type ApiResource, type ResourceStore } from "./reso
 
 const defaultMissingSeriesEvaluationsToResolve = 2;
 const defaultWorkerIntervalMs = 1_000;
+const defaultEvaluationTimeoutMs = 30_000;
+const defaultShutdownTimeoutMs = 5_000;
 const maximumConcurrentRuleEvaluations = 8;
 
 export interface AlertRuleEvaluationContext {
@@ -123,6 +125,10 @@ export interface AlertRuleEvaluatorOptions {
   provider: AlertRuleEvaluationProvider;
   stateStore?: AlertRuleEvaluationStateStore;
   intervalMs?: number;
+  /** How long one rule evaluation may take before it fails; it then follows the rule's execution error state. */
+  evaluationTimeoutMs?: number;
+  /** How long `stop` waits for provider calls that do not react to their abort signal. */
+  shutdownTimeoutMs?: number;
   now?: () => number;
   onError?: (error: unknown) => void;
 }
@@ -219,6 +225,22 @@ function instanceEvaluation(value: unknown): AlertInstanceEvaluation {
   };
 }
 
+/** Without any data there are no labels to match, so a policy other than NoData applies to every instance the rule has. */
+function applyNoDataToPreviousInstances(
+  evaluations: AlertInstanceEvaluation[],
+  previousInstances: readonly AlertInstanceSnapshot[],
+  settings: AlertRuleEvaluationSettings,
+): AlertInstanceEvaluation[] {
+  const [evaluation] = evaluations;
+  if (
+    evaluations.length !== 1 || evaluation?.state !== "NoData" || Object.keys(evaluation.labels).length > 0 ||
+    previousInstances.length === 0 || (settings.noDataState ?? "NoData") === "NoData"
+  ) {
+    return evaluations;
+  }
+  return previousInstances.map(({ labels }) => ({ ...evaluation, labels }));
+}
+
 function applyMissingSeries(
   previous: AlertInstanceSnapshot,
   settings: AlertRuleEvaluationSettings,
@@ -300,6 +322,24 @@ function statusIsChanged(previous: Record<string, unknown>, next: Record<string,
   return JSON.stringify(previous) !== JSON.stringify(next);
 }
 
+function rejectOnAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const abort = (): void => reject(signal.reason as Error);
+    if (signal.aborted) {
+      abort();
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    void promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+function positiveMilliseconds(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) {
+    throw new TypeError(`Alert rule evaluator ${name} must be a positive integer`);
+  }
+  return value;
+}
+
 function namespaceForOrganization(id: number): string {
   return id === 1 ? "default" : `org-${id}`;
 }
@@ -309,10 +349,16 @@ export class AlertRuleEvaluator {
   private readonly stateStore: AlertRuleEvaluationStateStore;
   private readonly now: () => number;
   private readonly intervalMs: number;
+  private readonly evaluationTimeoutMs: number;
+  private readonly shutdownTimeoutMs: number;
+  /** Rules that are waiting for a slot or being evaluated. */
+  private readonly inFlight = new Map<string, Promise<void>>();
+  /** Provider calls that have not settled, including those the evaluator gave up on. */
+  private readonly providerCalls = new Set<Promise<unknown>>();
+  private readonly waitingForSlot: Array<() => void> = [];
+  private usedSlots = 0;
   private timer: ReturnType<typeof setInterval> | undefined;
   private controller: AbortController | undefined;
-  private running = false;
-  private runAgain = false;
 
   constructor(private readonly options: AlertRuleEvaluatorOptions) {
     this.stateStore = options.stateStore ?? new AlertRuleEvaluationStateStore();
@@ -321,52 +367,82 @@ export class AlertRuleEvaluator {
     if (!Number.isSafeInteger(this.intervalMs) || this.intervalMs < 50) {
       throw new TypeError("Alert rule evaluator interval must be an integer of at least 50ms");
     }
+    this.evaluationTimeoutMs = positiveMilliseconds(options.evaluationTimeoutMs ?? defaultEvaluationTimeoutMs, "evaluation timeout");
+    this.shutdownTimeoutMs = positiveMilliseconds(options.shutdownTimeoutMs ?? defaultShutdownTimeoutMs, "shutdown timeout");
   }
 
   start(): void {
     if (this.timer) {
       return;
     }
-    this.controller = new AbortController();
+    this.controller ??= new AbortController();
     void this.runOnce();
     this.timer = setInterval(() => void this.runOnce(), this.intervalMs);
     this.timer.unref();
   }
 
-  stop(): void {
+  /**
+   * Aborts running evaluations at once; none of them writes state after this call.
+   * The promise resolves when their provider calls have settled or the shutdown timeout has passed.
+   */
+  async stop(): Promise<void> {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
     this.controller?.abort();
     this.controller = undefined;
-    this.runAgain = false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled([...this.inFlight.values(), ...this.providerCalls]),
+      new Promise<void>((resolve) => { timeout = setTimeout(resolve, this.shutdownTimeoutMs); }),
+    ]);
+    clearTimeout(timeout);
   }
 
+  /** Evaluates the rules that are due, except those still in flight, and resolves when the rules it started are done. */
   async runOnce(timestamp = this.now()): Promise<void> {
-    if (this.running) {
-      this.runAgain = true;
-      return;
-    }
-    this.running = true;
+    this.controller ??= new AbortController();
+    const { signal } = this.controller;
     try {
-      const signal = this.controller?.signal ?? new AbortController().signal;
-      await this.evaluateOrganizations(timestamp, signal);
+      const evaluations = this.takeDueRules(timestamp).map(({ namespace, rule }) => this.startEvaluation(namespace, rule, timestamp, signal));
+      await Promise.all(evaluations);
     } catch (error) {
       this.options.onError?.(error);
+    }
+  }
+
+  private startEvaluation(namespace: string, rule: ApiResource, timestamp: number, signal: AbortSignal): Promise<void> {
+    const key = this.scheduleKey(namespace, rule.metadata.uid);
+    const evaluation = this.withEvaluationSlot(async () => {
+      if (!signal.aborted) {
+        await this.evaluateRule(namespace, rule, timestamp, signal);
+      }
+    }).catch((error: unknown) => this.options.onError?.(error)).finally(() => this.inFlight.delete(key));
+    this.inFlight.set(key, evaluation);
+    return evaluation;
+  }
+
+  private async withEvaluationSlot(run: () => Promise<void>): Promise<void> {
+    if (this.usedSlots >= maximumConcurrentRuleEvaluations) {
+      // The evaluation that finishes hands over its slot, so `usedSlots` does not change.
+      await new Promise<void>((resolve) => this.waitingForSlot.push(resolve));
+    } else {
+      this.usedSlots += 1;
+    }
+    try {
+      await run();
     } finally {
-      this.running = false;
-      if (this.runAgain) {
-        this.runAgain = false;
-        queueMicrotask(() => void this.runOnce());
+      const next = this.waitingForSlot.shift();
+      if (next) {
+        next();
+      } else {
+        this.usedSlots -= 1;
       }
     }
   }
 
-  private async evaluateOrganizations(timestamp: number, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) {
-      return;
-    }
+  private takeDueRules(timestamp: number): Array<{ namespace: string; rule: ApiResource }> {
     const organizations = this.options.users.listOrganizations({ perPage: 1_000, page: 0 });
     const pageCount = Math.ceil(organizations.totalCount / 1_000);
     const namespaces: string[] = [];
@@ -375,7 +451,7 @@ export class AlertRuleEvaluator {
     }
 
     const seenSchedules = new Set<string>();
-    const dueRules: Array<{ namespace: string; rule: ApiResource; schedule: ScheduledRule }> = [];
+    const dueRules: Array<{ namespace: string; rule: ApiResource }> = [];
     for (const namespace of namespaces) {
       const rules = this.options.store.list(alertRuleDefinition, namespace).items;
       for (const rule of rules) {
@@ -384,6 +460,10 @@ export class AlertRuleEvaluator {
         seenSchedules.add(key);
         const spec = rule.spec;
         if (spec.paused === true) {
+          this.schedules.delete(key);
+          if (this.stateStore.list(namespace, uid).length > 0) {
+            this.stateStore.clear(namespace, uid);
+          }
           this.writePausedStatus(namespace, rule, timestamp);
           continue;
         }
@@ -401,9 +481,9 @@ export class AlertRuleEvaluator {
           ? existing
           : { namespace, uid, generation: rule.metadata.generation, intervalMs, nextEvaluationAt: timestamp };
         this.schedules.set(key, schedule);
-        if (timestamp >= schedule.nextEvaluationAt) {
+        if (timestamp >= schedule.nextEvaluationAt && !this.inFlight.has(key)) {
           schedule.nextEvaluationAt = timestamp + intervalMs;
-          dueRules.push({ namespace, rule, schedule });
+          dueRules.push({ namespace, rule });
         }
       }
     }
@@ -421,23 +501,24 @@ export class AlertRuleEvaluator {
       }
     }
 
-    let nextIndex = 0;
-    const worker = async (): Promise<void> => {
-      while (true) {
-        if (signal.aborted) {
-          return;
-        }
-        const index = nextIndex;
-        nextIndex += 1;
-        const item = dueRules[index];
-        if (!item) {
-          return;
-        }
-        await this.evaluateRule(item.namespace, item.rule, timestamp, signal);
-      }
-    };
-    const workerCount = Math.min(dueRules.length, maximumConcurrentRuleEvaluations);
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    return dueRules;
+  }
+
+  private async callProvider(context: Omit<AlertRuleEvaluationContext, "signal">, signal: AbortSignal): Promise<AlertRuleEvaluationResult> {
+    const timeoutController = new AbortController();
+    const timeout = setTimeout(() => {
+      timeoutController.abort(new Error(`Alert rule evaluation timed out after ${this.evaluationTimeoutMs}ms`));
+    }, this.evaluationTimeoutMs);
+    const evaluationSignal = AbortSignal.any([signal, timeoutController.signal]);
+    const call = (async () => await this.options.provider.evaluate({ ...context, signal: evaluationSignal }))();
+    this.providerCalls.add(call);
+    void call.catch(() => undefined).finally(() => this.providerCalls.delete(call));
+    try {
+      // A provider that ignores its signal would otherwise hold the rule and its slot; its late result is dropped here.
+      return await rejectOnAbort(call, evaluationSignal);
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   private async evaluateRule(namespace: string, rule: ApiResource, timestamp: number, signal: AbortSignal): Promise<void> {
@@ -446,13 +527,12 @@ export class AlertRuleEvaluator {
     const settings = ruleSettings(rule);
     let evaluations: AlertInstanceEvaluation[];
     try {
-      const result = await this.options.provider.evaluate({
+      const result = await this.callProvider({
         namespace,
         rule,
         scheduledAt: new Date(timestamp).toISOString(),
         previousInstances,
-        signal,
-      });
+      }, signal);
       if (!result || !Array.isArray(result.instances)) {
         throw new TypeError("Alert rule evaluation provider must return an instances array");
       }
@@ -465,6 +545,7 @@ export class AlertRuleEvaluator {
         }
         evaluationKeys.add(key);
       }
+      evaluations = applyNoDataToPreviousInstances(evaluations, previousInstances, settings);
       if (signal.aborted) {
         return;
       }
@@ -503,12 +584,12 @@ export class AlertRuleEvaluator {
       }
     }
 
-    this.stateStore.replace(namespace, rule.metadata.uid, nextInstances);
     const currentRule = this.options.store.get(alertRuleDefinition, namespace, rule.metadata.name);
-    if (!currentRule || currentRule.metadata.generation !== rule.metadata.generation) {
+    if (currentRule?.metadata.uid !== rule.metadata.uid || currentRule.metadata.generation !== rule.metadata.generation) {
       this.stateStore.clear(namespace, rule.metadata.uid);
       return;
     }
+    this.stateStore.replace(namespace, rule.metadata.uid, nextInstances);
     const nextStatus = statusForInstances(
       currentRule.status ?? {},
       nextInstances,

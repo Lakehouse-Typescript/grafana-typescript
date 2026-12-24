@@ -216,10 +216,7 @@ async function authenticateLegacyPlaylistRequest(
   config: GrafanaConfig,
   write: boolean,
 ): Promise<AuthenticatedIdentity | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    request.cookies?.[config.auth.loginCookieName],
-  );
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     if (config.auth.basicAuthEnabled) reply.header("WWW-Authenticate", 'Basic realm="Grafana"');
     legacyError(reply, 401, "Authentication is required");

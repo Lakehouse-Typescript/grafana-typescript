@@ -671,6 +671,7 @@ test("sends password resets through the email provider and revokes existing sess
   const sent = await app.inject({
     method: "POST",
     url: "/api/user/password/send-reset-email",
+    headers: { host: "attacker.example" },
     payload: { userOrEmail: "reset-user@example.test" },
   });
   assert.equal(sent.statusCode, 200, sent.body);
@@ -678,7 +679,10 @@ test("sends password resets through the email provider and revokes existing sess
   assert.equal(messages.length, 1);
   assert.equal(messages[0]?.email, "reset-user@example.test");
   assert.equal(messages[0]?.login, "reset-user");
-  assert.ok(messages[0]?.resetUrl.includes(`/user/password/reset?code=${messages[0]?.code}`));
+  // The link carries a one-use code, so it must not point at a host taken from the request.
+  const resetUrl = new URL(messages[0]?.resetUrl ?? "");
+  assert.equal(resetUrl.hostname, "localhost");
+  assert.equal(`${resetUrl.pathname}${resetUrl.search}`, `/user/password/reset?code=${messages[0]?.code}`);
   assert.ok(messages[0]?.expiresAt > Date.now());
   const storedCode = database.get<{ count: number }>(
     "SELECT COUNT(*) AS count FROM grafana_password_reset_code WHERE code_hash = ?",

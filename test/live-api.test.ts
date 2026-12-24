@@ -1099,3 +1099,25 @@ test("streams provisioned resource changes through Grafana Live watch channels",
     viewerSocket.terminate();
   }
 });
+
+test("shuts down without waiting for WebSocket clients that do not answer", async () => {
+  const database = new SqliteDatabase(":memory:");
+  const users = new UserStore(database);
+  const config = createConfig();
+  await users.ensureInitialAdmin(config.security);
+  const app = createGrafanaApp({ config, database, userStore: users });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const address = app.server.address();
+  assert.ok(address && typeof address !== "string");
+  const client = new WebSocketClient(`ws://127.0.0.1:${address.port}/api/live/ws`, {
+    headers: { authorization: authorization("admin", "admin"), origin: `http://127.0.0.1:${address.port}` },
+  });
+  await once(client, "open");
+  client.pause();
+  client.on("error", () => {});
+
+  const startedAt = Date.now();
+  await app.close();
+  assert.ok(Date.now() - startedAt < 10_000, `closing took ${Date.now() - startedAt} ms`);
+  client.terminate();
+});

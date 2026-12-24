@@ -107,6 +107,20 @@ export function validateShortURLPath(rawPath: string, statusCode = 422): void {
   if (path.startsWith("/")) {
     invalidPath("spec.path must be relative");
   }
+  if (!shortURLTarget("http://grafana.invalid/root", path)) {
+    invalidPath("spec.path cannot contain path traversal");
+  }
+}
+
+/** Resolves a short URL's path, or returns `null` when a browser would leave Grafana's own path. */
+function shortURLTarget(appURL: string, path: string): string | null {
+  const root = new URL(`${appURL}/`);
+  const relativePath = path.trim();
+  if (!URL.canParse(relativePath, root)) {
+    return null;
+  }
+  const target = new URL(relativePath, root);
+  return target.origin === root.origin && target.pathname.startsWith(root.pathname) ? target.href : null;
 }
 
 export function validateShortURLStatus(status: Record<string, unknown>): void {
@@ -222,10 +236,7 @@ async function authorizeNative(
   users: UserStore,
   config: GrafanaConfig,
 ): Promise<AuthorizedShortURLRequest | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    request.cookies?.[config.auth.loginCookieName],
-  );
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     sendUnauthorized(reply, config.auth.basicAuthEnabled);
     return null;
@@ -250,10 +261,7 @@ async function authorizeLegacy(
   users: UserStore,
   config: GrafanaConfig,
 ): Promise<AuthenticatedIdentity | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    request.cookies?.[config.auth.loginCookieName],
-  );
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     sendUnauthorized(reply, config.auth.basicAuthEnabled);
     return null;
@@ -363,7 +371,10 @@ export function registerShortURLRoutes(
     } catch (error) {
       return sendError(reply, error);
     }
-    const url = `${configuredAppURL(request, config)}/${path}`;
+    const url = shortURLTarget(configuredAppURL(request, config), path);
+    if (!url) {
+      return sendNotFound(reply, name);
+    }
     updateLastSeenAt(store, item);
     if (request.query.redirect === "false") {
       return reply.send({ url });
@@ -412,10 +423,10 @@ export function registerShortURLRoutes(
       return reply;
     }
     const uid = request.params.uid ?? "";
-    markLegacyRoute(reply, `${legacyReplacementCollection}/${uid}`);
     if (!isValidShortUID(uid)) {
       return sendError(reply, new ResourceStoreError(400, "BadRequest", "Invalid short URL UID format", { uid }));
     }
+    markLegacyRoute(reply, `${legacyReplacementCollection}/${uid}`);
     const item = shortURLResource(store, namespaceForOrganization(identity.user.organizationId), uid);
     if (!item) {
       return sendNotFound(reply, uid);
@@ -442,8 +453,12 @@ export function registerShortURLRoutes(
     try {
       const path = typeof item.spec.path === "string" ? item.spec.path : "";
       validateShortURLPath(path);
+      const url = shortURLTarget(appURL, path);
+      if (!url) {
+        returnToApp(reply, appURL, 307);
+        return reply;
+      }
       updateLastSeenAt(store, item);
-      const url = `${appURL}/${path}`;
       return reply.code(302).header("Location", url).send();
     } catch {
       returnToApp(reply, appURL, 307);

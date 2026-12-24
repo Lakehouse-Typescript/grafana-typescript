@@ -331,6 +331,7 @@ function classicVariable(
     return {
       kind: "AdhocVariable",
       group: sourceRef.group,
+      ...(sourceRef.name ? { datasource: { name: sourceRef.name } } : {}),
       spec: {
         ...common,
         baseFilters: asArray(source.baseFilters),
@@ -823,6 +824,82 @@ function gridPosition(panel: JsonRecord): { x: number; y: number; width: number;
   };
 }
 
+const gridColumns = 24;
+const defaultLegacyRowHeight = 7;
+
+function legacyGridHeight(value: unknown, fallback: number): number {
+  const pixels = typeof value === "string" ? Number.parseInt(value, 10) : value;
+  return typeof pixels === "number" && pixels > 0 ? Math.ceil(Math.max(pixels, 90) / 38) : fallback;
+}
+
+/** Fills a row from left to right, stacks panels that are lower than the row, and wraps when the row is full. */
+function legacyRowPlacement(top: number, rowHeight: number) {
+  const columnBottoms = new Array<number>(gridColumns).fill(top);
+  let lineTop = top;
+  return {
+    place(width: number, height: number): { x: number; y: number } {
+      let x = 0;
+      let y = Number.POSITIVE_INFINITY;
+      for (let column = 0; column <= gridColumns - width; column += 1) {
+        const bottom = Math.max(...columnBottoms.slice(column, column + width));
+        if (bottom < y) {
+          x = column;
+          y = bottom;
+        }
+      }
+      if (y >= lineTop + rowHeight) {
+        lineTop = Math.max(...columnBottoms);
+        columnBottoms.fill(lineTop);
+        x = 0;
+        y = lineTop;
+      }
+      columnBottoms.fill(y + height, x, x + width);
+      return { x, y };
+    },
+    bottom: () => Math.max(...columnBottoms),
+  };
+}
+
+/** Dashboards before schema version 16 keep their panels in `rows`, with a width in twelfths and a height in pixels. */
+function legacyRowPanels(dashboard: JsonRecord): JsonRecord[] {
+  if (integerValue(dashboard.schemaVersion, 0) >= 16) return [];
+  const rows = asArray(dashboard.rows)
+    .map(asRecord)
+    .filter((row): row is JsonRecord => row !== undefined && !row.repeatIteration);
+  const showRows = rows.some((row) => row.collapse || row.showTitle || row.repeat);
+  const result: JsonRecord[] = [];
+  let y = 0;
+  for (const row of rows) {
+    const rowY = y;
+    if (showRows) y += 1;
+    const rowHeight = legacyGridHeight(row.height, defaultLegacyRowHeight);
+    const placement = legacyRowPlacement(y, rowHeight);
+    const panels = asArray(row.panels).flatMap((value) => {
+      const panel = asRecord(value);
+      if (!panel) return [];
+      const width = Math.min(gridColumns, Math.max(1, Math.floor(numberValue(panel.span, 0) || 4) * 2));
+      const height = legacyGridHeight(panel.height, rowHeight);
+      return [{ ...panel, gridPos: { ...placement.place(width, height), w: width, h: height } }];
+    });
+    const collapsed = Boolean(row.collapse);
+    if (showRows) {
+      result.push({
+        type: "row",
+        title: row.title,
+        collapsed,
+        repeat: row.repeat,
+        gridPos: { x: 0, y: rowY, w: gridColumns, h: 1 },
+        panels: collapsed ? panels : [],
+      });
+    }
+    if (!collapsed) {
+      result.push(...panels);
+      y = placement.bottom();
+    }
+  }
+  return result;
+}
+
 function classicAnnotationFilter(value: unknown): JsonRecord | undefined {
   const filter = asRecord(value);
   if (!filter) return undefined;
@@ -948,7 +1025,7 @@ export function classicDashboardToV2Spec(
       },
     };
   };
-  const panelValues = asArray(dashboard.panels);
+  const panelValues = [...asArray(dashboard.panels), ...legacyRowPanels(dashboard)];
   const hasRows = panelValues.some((value) => asRecord(value)?.type === "row");
   let layout: JsonRecord;
   if (!hasRows) {

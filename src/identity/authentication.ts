@@ -1,4 +1,7 @@
+import type { FastifyRequest } from "fastify";
+
 import type { GrafanaConfig } from "../config.js";
+import { UserStoreError } from "../error-definitions.js";
 import type { UserIdentity, UserStore } from "./user-store.js";
 import type { ServiceAccountStore } from "./service-account-store.js";
 
@@ -72,6 +75,46 @@ export class AuthenticationService {
     private readonly serviceAccounts?: ServiceAccountStore,
   ) {}
 
+  /**
+   * Authenticates a request and applies its `X-Grafana-Org-Id` header.
+   *
+   * Throws when the header names an organization the caller cannot use, so that a request never falls
+   * back to acting on a different organization from the one it asked for.
+   */
+  async authenticateRequest(
+    request: FastifyRequest,
+    authorization: string | undefined = request.headers.authorization,
+  ): Promise<AuthenticatedIdentity | null> {
+    const identity = await this.authenticate(authorization, request.cookies?.[this.config.loginCookieName] || undefined);
+    const requestedOrganization = request.headers["x-grafana-org-id"];
+    return identity && requestedOrganization !== undefined
+      ? this.selectOrganization(identity, requestedOrganization)
+      : identity;
+  }
+
+  private selectOrganization(
+    identity: AuthenticatedIdentity,
+    requestedOrganization: string | string[],
+  ): AuthenticatedIdentity {
+    if (typeof requestedOrganization !== "string" || !/^[1-9][0-9]*$/.test(requestedOrganization)) {
+      throw new UserStoreError(400, "BadRequest", "X-Grafana-Org-Id must be a positive organization ID");
+    }
+    const organizationId = Number(requestedOrganization);
+    if (organizationId === identity.user.organizationId) {
+      return identity;
+    }
+    const role = identity.method === "service-account" || !Number.isSafeInteger(organizationId)
+      ? null
+      : this.users.getOrganizationRole(identity.user.id, organizationId);
+    if (role === null && !identity.user.serverAdmin) {
+      throw new UserStoreError(403, "Forbidden", "Access denied");
+    }
+    if (!Number.isSafeInteger(organizationId) || !this.users.hasOrganization(organizationId)) {
+      throw new UserStoreError(404, "NotFound", `Organization ${requestedOrganization} was not found`);
+    }
+    return { ...identity, user: { ...identity.user, organizationId, organizationRole: role ?? "None" } };
+  }
+
   async authenticate(
     authorization: string | undefined,
     sessionToken: string | undefined,
@@ -79,7 +122,7 @@ export class AuthenticationService {
     if (this.config.basicAuthEnabled) {
       const credentials = parseBasicAuthorization(authorization);
       if (credentials) {
-        const user = await this.users.authenticate(credentials.login, credentials.password);
+        const user = await this.users.authenticate(credentials.login, credentials.password, this.verifyOptions());
         if (user) {
           return { user, method: "basic" };
         }
@@ -124,7 +167,7 @@ export class AuthenticationService {
     password: string,
     metadata: { clientIp?: string; userAgent?: string } = {},
   ): Promise<LoginResult | null> {
-    const user = await this.users.authenticate(login, password);
+    const user = await this.users.authenticate(login, password, this.verifyOptions());
     if (!user) {
       return null;
     }
@@ -133,6 +176,10 @@ export class AuthenticationService {
       user,
       sessionToken: this.users.createSession(user.id, this.config.sessionMaximumLifetimeMs, Date.now(), metadata),
     };
+  }
+
+  private verifyOptions() {
+    return { bruteForceProtection: !this.config.disableBruteForceLoginProtection };
   }
 
   logout(sessionToken: string | undefined): void {

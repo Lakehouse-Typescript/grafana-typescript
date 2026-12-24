@@ -527,3 +527,59 @@ test("matches Grafana datasource fallback, mixed-panel, and query-ref behavior",
   assert.equal(asRecord(unknownStringQuery).group, "");
   assert.deepEqual(asRecord(unknownStringQuery).datasource, { name: "missing-source" });
 });
+
+test("places the panels of dashboards from before the grid layout", () => {
+  const panel = (id: number, extra: JsonRecord = {}) => ({ id, type: "timeseries", title: `Panel ${id}`, ...extra });
+  const positions = (items: unknown) => (items as JsonRecord[]).map((item) => {
+    const { x, y, width, height, element } = asRecord(item.spec);
+    return [asRecord(element).name, x, y, width, height];
+  });
+
+  const plain = classicDashboardToV2Spec({
+    title: "Rows without titles",
+    schemaVersion: 14,
+    rows: [
+      { height: "250px", panels: [panel(1, { span: 8 }), panel(2, { span: 4, height: 100 }), panel(3, { span: 4, height: 100 })] },
+      { height: 200, panels: [panel(4, { span: 12 }), panel(5)] },
+    ],
+  });
+  assert.equal(asRecord(plain.layout).kind, "GridLayout");
+  assert.deepEqual(Object.keys(asRecord(plain.elements)).length, 5);
+  assert.deepEqual(positions(asRecord(asRecord(plain.layout).spec).items), [
+    ["panel-1", 0, 0, 16, 7],
+    ["panel-2", 16, 0, 8, 3],
+    ["panel-3", 16, 3, 8, 3],
+    ["panel-4", 0, 7, 24, 6],
+    ["panel-5", 0, 13, 8, 6],
+  ]);
+
+  const titled = classicDashboardToV2Spec({
+    title: "Rows with titles",
+    schemaVersion: 14,
+    rows: [
+      { title: "Open", showTitle: true, panels: [panel(1, { span: 6 })] },
+      { title: "Closed", collapse: true, panels: [panel(2, { span: 6 })] },
+    ],
+  });
+  const rows = (asRecord(asRecord(titled.layout).spec).rows as JsonRecord[]).map((row) => asRecord(row.spec));
+  assert.deepEqual(rows.map((row) => [row.title, row.collapse]), [["Open", false], ["Closed", true]]);
+  assert.deepEqual(Object.keys(asRecord(titled.elements)).sort(), ["panel-1", "panel-2"]);
+
+  const current = classicDashboardToV2Spec({ title: "Current", schemaVersion: 42, panels: [], rows: [{ panels: [panel(1)] }] });
+  assert.deepEqual(current.elements, {}, "`rows` has no meaning in later schema versions");
+});
+
+test("keeps the datasource of ad hoc filters across conversion", () => {
+  const datasource = { type: "prometheus", uid: "prom-main" };
+  const spec = classicDashboardToV2Spec({
+    title: "Ad hoc filters",
+    schemaVersion: 42,
+    panels: [],
+    templating: { list: [{ type: "adhoc", name: "Filters", datasource, filters: [] }] },
+  });
+  const variable = asRecord((spec.variables as unknown[])[0]);
+  assert.deepEqual(variable.datasource, { name: "prom-main" });
+  const classic = v2DashboardToClassicSpec(spec as unknown as Parameters<typeof v2DashboardToClassicSpec>[0]);
+  const [restored] = asRecord(classic.templating).list as JsonRecord[];
+  assert.deepEqual(asRecord(restored).datasource, datasource);
+});

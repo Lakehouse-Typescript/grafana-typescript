@@ -1538,3 +1538,61 @@ test("lists datasource connections with UID filtering and continuation tokens", 
   });
   assert.equal(invalidLimit.statusCode, 400);
 });
+
+test("reads Grafana's relative time ranges", async (context) => {
+  const ranges: Array<[number, number]> = [];
+  const registry = new DataSourceQueryRegistry().register("custom", {
+    execute: ({ query }) => {
+      ranges.push([query.from, query.to]);
+      return { frames: [] };
+    },
+  });
+  const { app, dataSources } = await createApp(context, undefined, registry);
+  const source = dataSources.create(1, { name: "Custom", type: "custom" });
+  const range = async (from: string, to: string) => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/ds/query",
+      headers: { authorization: basic() },
+      payload: { from, to, queries: [{ refId: "A", datasource: { uid: source.uid } }] },
+    });
+    assert.equal(response.statusCode, 200, `${from} to ${to}: ${response.body}`);
+    return ranges.at(-1)!;
+  };
+  context.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2024, 2, 31, 15, 30, 45, 500) });
+
+  assert.deepEqual(await range("now-1M", "now"), [Date.UTC(2024, 1, 29, 15, 30, 45, 500), Date.now()]);
+  assert.deepEqual(await range("now-1y", "now-5m"), [Date.UTC(2023, 2, 31, 15, 30, 45, 500), Date.now() - 300_000]);
+  assert.deepEqual(await range("now/d", "now/d"), [Date.UTC(2024, 2, 31), Date.UTC(2024, 3, 1) - 1]);
+  assert.deepEqual(await range("now-1d/d", "now/h"), [Date.UTC(2024, 2, 30), Date.UTC(2024, 2, 31, 16) - 1]);
+  assert.deepEqual(await range("now/d+8h", "now/y"), [Date.UTC(2024, 2, 31, 8), Date.UTC(2025, 0, 1) - 1]);
+  assert.deepEqual(await range("now/w", "now"), [Date.UTC(2024, 2, 25), Date.now()]);
+  assert.deepEqual(await range("now/M", "now"), [Date.UTC(2024, 2, 1), Date.now()]);
+  assert.deepEqual(await range("now-1d+6h", "now"), [Date.now() - 18 * 3_600_000, Date.now()]);
+});
+
+test("does not let the HTTP API lock a data source as read-only", async (context) => {
+  const { app } = await createApp(context);
+  const headers = { authorization: basic() };
+  const created = await app.inject({
+    method: "POST",
+    url: "/api/datasources",
+    headers,
+    payload: { name: "Editable", type: "testdata", access: "proxy", readOnly: true },
+  });
+  assert.equal(created.statusCode, 200, created.body);
+  assert.equal(created.json().datasource.readOnly, false);
+  const deleted = await app.inject({ method: "DELETE", url: `/api/datasources/uid/${created.json().datasource.uid}`, headers });
+  assert.equal(deleted.statusCode, 200, deleted.body);
+});
+
+test("rejects a data-source UID that is not a string", async (context) => {
+  const { app } = await createApp(context);
+  const response = await app.inject({
+    method: "POST",
+    url: "/api/datasources",
+    headers: { authorization: basic() },
+    payload: { name: "Numeric", type: "testdata", access: "proxy", uid: 7 },
+  });
+  assert.equal(response.statusCode, 400, response.body);
+});

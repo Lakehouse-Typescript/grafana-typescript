@@ -46,11 +46,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-function sessionToken(request: FastifyRequest, config: GrafanaConfig): string | undefined {
-  const token = request.cookies?.[config.auth.loginCookieName];
-  return token || undefined;
-}
-
 function organizationIdFromNamespace(namespace: string): number | null {
   if (namespace === "default") {
     return 1;
@@ -260,10 +255,7 @@ async function identityForNamespace(
   users: UserStore,
   config: GrafanaConfig,
 ): Promise<{ identity: AuthenticatedIdentity; organizationId: number } | null> {
-  const identity = await authentication.authenticate(
-    request.headers.authorization,
-    sessionToken(request, config),
-  );
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     unauthorized(reply, config.auth.basicAuthEnabled);
     return null;
@@ -381,7 +373,7 @@ function registerLegacyTeamRoutes(
   config: GrafanaConfig,
 ): void {
   app.get<{ Querystring: TeamQuery }>("/api/teams/search", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -414,7 +406,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.get<{ Params: TeamParams }>("/api/teams/:id", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -441,7 +433,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.post<{ Body: Record<string, unknown> }>("/api/teams", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -468,7 +460,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.put<{ Params: TeamParams; Body: Record<string, unknown> }>("/api/teams/:id", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -517,7 +509,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.delete<{ Params: TeamParams }>("/api/teams/:id", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -538,7 +530,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.get<{ Params: TeamParams }>("/api/teams/:teamId/members", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -558,7 +550,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.post<{ Params: TeamParams; Body: Record<string, unknown> }>("/api/teams/:teamId/members", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -584,7 +576,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.delete<{ Params: TeamParams }>("/api/teams/:teamId/members/:userId", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -610,7 +602,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.put<{ Params: TeamParams; Body: Record<string, unknown> }>("/api/teams/:teamId/members", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -635,7 +627,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.get<{ Params: TeamParams }>("/api/teams/:teamId/groups", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -655,7 +647,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.post<{ Params: TeamParams; Body: Record<string, unknown> }>("/api/teams/:teamId/groups", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -683,7 +675,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.delete<{ Params: TeamParams; Querystring: TeamQuery }>("/api/teams/:teamId/groups", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -711,7 +703,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.get<{ Params: TeamParams; Querystring: TeamQuery }>("/api/teams/:teamId/groups/search", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -753,7 +745,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.get("/api/user/teams", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;
@@ -765,7 +757,7 @@ function registerLegacyTeamRoutes(
   });
 
   app.get<{ Params: TeamParams }>("/api/users/:userId/teams", async (request, reply) => {
-    const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+    const identity = await authentication.authenticateRequest(request);
     if (!identity) {
       unauthorized(reply, config.auth.basicAuthEnabled);
       return reply;

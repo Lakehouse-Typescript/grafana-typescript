@@ -1,9 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
 
 import type { GrafanaConfig } from "../config.js";
 import { AuthenticationService, type AuthenticatedIdentity } from "../identity/authentication.js";
+import { wildcardPath } from "../request-parameters.js";
 import type { UserStore } from "../identity/user-store.js";
 import type { TeamStore } from "../identity/team-store.js";
 import type { ServiceAccountStore } from "../identity/service-account-store.js";
@@ -77,6 +79,7 @@ type PlannedDataSourceQuery = {
 };
 
 const MAX_DATA_SOURCE_CONNECTION_PAGE_SIZE = 5_000;
+const DATA_SOURCE_PROXY_TIMEOUT_MS = 30_000;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -88,10 +91,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function requestedDataSourceType(request: FastifyRequest): string | undefined {
   const query = asRecord(request.query);
   return typeof query?.ds_type === "string" ? query.ds_type : undefined;
-}
-
-function sessionToken(request: FastifyRequest, config: GrafanaConfig): string | undefined {
-  return request.cookies?.[config.auth.loginCookieName] || undefined;
 }
 
 function unauthorized(reply: FastifyReply, basicAuthEnabled: boolean) {
@@ -113,7 +112,7 @@ async function dataSourceAccess(
   config: GrafanaConfig,
   permission: "read" | "create",
 ): Promise<{ identity: AuthenticatedIdentity; organizationId: number } | null> {
-  const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     unauthorized(reply, config.auth.basicAuthEnabled);
     return null;
@@ -122,24 +121,7 @@ async function dataSourceAccess(
     forbidden(reply);
     return null;
   }
-  const requested = request.headers["x-grafana-org-id"];
-  let organizationId = identity.user.organizationId;
-  if (requested !== undefined) {
-    if (typeof requested !== "string" || !/^[1-9][0-9]*$/.test(requested)) {
-      reply.code(400).send({ message: "X-Grafana-Org-Id must be a positive organization ID" });
-      return null;
-    }
-    organizationId = Number(requested);
-    if (!Number.isSafeInteger(organizationId) || !users.hasOrganization(organizationId)) {
-      reply.code(404).send({ message: `Organization ${requested} was not found` });
-      return null;
-    }
-    if (organizationId !== identity.user.organizationId && !identity.user.serverAdmin) {
-      forbidden(reply);
-      return null;
-    }
-  }
-  return { identity, organizationId };
+  return { identity, organizationId: identity.user.organizationId };
 }
 
 function dataSourceResponse(dataSource: DataSourceRecord) {
@@ -270,7 +252,7 @@ async function dataSourceNamespaceAccess(
   config: GrafanaConfig,
   permission: "read" | "create" = "read",
 ): Promise<{ identity: AuthenticatedIdentity; organizationId: number } | null> {
-  const identity = await authentication.authenticate(request.headers.authorization, sessionToken(request, config));
+  const identity = await authentication.authenticateRequest(request);
   if (!identity) {
     unauthorized(reply, config.auth.basicAuthEnabled);
     return null;
@@ -509,7 +491,6 @@ function registerDataSourcePluginRoutes(
     resources,
   });
   app.get(versionPath, discovery);
-  app.get(`${versionPath}/`, discovery);
 
   app.get<{ Params: DataSourceResourceParams }>(`${namedPath}/access`, async (request, reply) => {
     const access = await dataSourceNamespaceAccess(request, reply, authentication, users, config);
@@ -552,7 +533,7 @@ function registerDataSourcePluginRoutes(
       }
       if (!requireDataSourceAccess(reply, store, teams, access.identity, dataSource, "query")) return reply;
       try {
-        const body = nativePluginQueryBody(request.body, dataSource.uid, dataSource.id);
+        const body = nativePluginQueryBody(request.body, dataSource.uid, dataSource.type, dataSource.id);
         return handleDataSourceQueries(body, reply, store, queryExecutors, access.organizationId, {
           useLocalTimeRange: true,
           includeTypeMeta: true,
@@ -627,8 +608,16 @@ function registerDataSourcePluginRoutes(
       if (!requireDataSourceAccess(reply, store, teams, access.identity, dataSource, "query")) return reply;
       return handleDataSourceResourceRequest(request, reply, store, resourceHandlers, access.organizationId, pluginId);
     };
-    app.all<{ Params: DataSourceResourceParams; Querystring: unknown; Body: unknown }>(`${namedPath}/resources`, resourceRequest);
-    app.all<{ Params: DataSourceResourceParams & { "*"?: string }; Querystring: unknown; Body: unknown }>(`${namedPath}/resources/*`, resourceRequest);
+    app.all<{ Params: DataSourceResourceParams; Querystring: unknown; Body: unknown }>(
+      `${namedPath}/resources`,
+      { config: { keepRepeatedQueryParameters: true } },
+      resourceRequest,
+    );
+    app.all<{ Params: DataSourceResourceParams & { "*"?: string }; Querystring: unknown; Body: unknown }>(
+      `${namedPath}/resources/*`,
+      { config: { keepRepeatedQueryParameters: true } },
+      resourceRequest,
+    );
   }
 
   if (proxyRegistry.hasConfiguredRoutes(pluginId)) {
@@ -646,8 +635,10 @@ function registerDataSourcePluginRoutes(
       if (!requireDataSourceAccess(reply, store, teams, access.identity, dataSource, "query")) return reply;
       return handleDataSourceProxyRequest(request, reply, store, proxyRegistry, access.organizationId, pluginId);
     };
-    app.all<{ Params: DataSourceResourceParams }>(`${namedPath}/proxy`, proxyRequest);
-    app.all<{ Params: DataSourceResourceParams & { "*"?: string } }>(`${namedPath}/proxy/*`, proxyRequest);
+    registerProxyRoutes(app, (proxyApp) => {
+      proxyApp.all<{ Params: DataSourceResourceParams }>(`${namedPath}/proxy`, proxyRequest);
+      proxyApp.all<{ Params: DataSourceResourceParams & { "*"?: string } }>(`${namedPath}/proxy/*`, proxyRequest);
+    });
   }
 
   const selectDataSources = (
@@ -1022,7 +1013,7 @@ function nativeDataSourceInput(
   };
 }
 
-function nativePluginQueryBody(value: unknown, uid: string, internalId: number): unknown {
+function nativePluginQueryBody(value: unknown, uid: string, type: string, internalId: number): unknown {
   const body = asRecord(value);
   if (!body || !Array.isArray(body.queries)) {
     return value;
@@ -1042,7 +1033,7 @@ function nativePluginQueryBody(value: unknown, uid: string, internalId: number):
     if (query.datasourceId !== undefined && Number(query.datasourceId) !== internalId) {
       throw new DataSourceStoreError(400, "BadRequest", "Every query must use the data source named in the request path");
     }
-    return { ...query, datasource: { uid } };
+    return { ...query, datasource: { type, uid } };
   });
   return { ...body, queries };
 }
@@ -1052,14 +1043,75 @@ function requestBody(value: unknown): DataSourceInput {
   if (!body) {
     throw new TypeError("The request body must be an object");
   }
-  return body as unknown as DataSourceInput;
+  // Only provisioning can mark a data source read-only. Grafana ignores the field here, because a client that
+  // echoes it back would otherwise lock itself out of editing or deleting the data source.
+  const { readOnly: _readOnly, ...input } = body;
+  return input as unknown as DataSourceInput;
 }
 
 function writeResponse(reply: FastifyReply, dataSource: DataSourceRecord, message: string) {
   return reply.send({ message, id: dataSource.id, name: dataSource.name, datasource: dataSourceResponse(dataSource) });
 }
 
-function parseTime(value: unknown, field: string, now: number): number {
+const RELATIVE_TIME_UNITS_MS: ReadonlyMap<string, number> = new Map([
+  ["ms", 1],
+  ["s", 1_000],
+  ["m", 60_000],
+  ["h", 3_600_000],
+  ["d", 86_400_000],
+  ["w", 604_800_000],
+]);
+
+function addTimeUnits(date: Date, amount: number, unit: string): void {
+  if (unit !== "M" && unit !== "y") {
+    date.setTime(date.getTime() + amount * RELATIVE_TIME_UNITS_MS.get(unit)!);
+    return;
+  }
+  const day = date.getUTCDate();
+  date.setUTCDate(1);
+  date.setUTCMonth(date.getUTCMonth() + amount * (unit === "y" ? 12 : 1));
+  // One month before March 31 is the last day of February.
+  date.setUTCDate(Math.min(day, new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate()));
+}
+
+function startOfTimeUnit(date: Date, unit: string): void {
+  switch (unit) {
+    case "s": date.setUTCMilliseconds(0); return;
+    case "m": date.setUTCSeconds(0, 0); return;
+    case "h": date.setUTCMinutes(0, 0, 0); return;
+  }
+  date.setUTCHours(0, 0, 0, 0);
+  switch (unit) {
+    case "w": date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7); return;
+    case "M": date.setUTCDate(1); return;
+    case "y": date.setUTCMonth(0, 1); return;
+  }
+}
+
+/**
+ * Reads Grafana's relative times, such as `now-5m`, `now-1M`, and `now-1d/d`, in UTC. Rounding goes to the
+ * start of the unit, or to its last millisecond with `roundUp`, which is how Grafana reads the end of a range.
+ */
+function parseRelativeTime(source: string, now: number, roundUp: boolean): number | null {
+  if (!/^now(?:[+-]\d{1,9}(?:ms|[smhdwMy])|\/[smhdwMy]){0,20}$/.test(source)) {
+    return null;
+  }
+  const date = new Date(now);
+  for (const [, operator, digits, unit] of source.matchAll(/([+\-/])(\d*)(ms|[smhdwMy])/g)) {
+    if (operator !== "/") {
+      addTimeUnits(date, operator === "-" ? -Number(digits) : Number(digits), unit!);
+      continue;
+    }
+    startOfTimeUnit(date, unit!);
+    if (roundUp) {
+      addTimeUnits(date, 1, unit!);
+      date.setTime(date.getTime() - 1);
+    }
+  }
+  return Number.isNaN(date.getTime()) ? null : date.getTime();
+}
+
+function parseTime(value: unknown, field: "from" | "to", now: number): number {
   if (typeof value === "number" && Number.isSafeInteger(value)) {
     return value;
   }
@@ -1073,24 +1125,9 @@ function parseTime(value: unknown, field: string, now: number): number {
       return epoch;
     }
   }
-  if (source === "now") {
-    return now;
-  }
-  const relative = /^now([+-])(\d+)(ms|s|m|h|d|w)$/.exec(source);
-  if (relative) {
-    const amount = Number(relative[2]);
-    const unit = relative[3];
-    const multiplier = unit === "ms" ? 1
-      : unit === "s" ? 1_000
-        : unit === "m" ? 60_000
-          : unit === "h" ? 3_600_000
-            : unit === "d" ? 86_400_000
-              : 604_800_000;
-    const direction = relative[1] === "+" ? 1 : -1;
-    const timestamp = now + direction * amount * multiplier;
-    if (Number.isSafeInteger(timestamp)) {
-      return timestamp;
-    }
+  const relative = parseRelativeTime(source, now, field === "to");
+  if (relative !== null) {
+    return relative;
   }
   const timestamp = Date.parse(source);
   if (Number.isFinite(timestamp)) {
@@ -1635,15 +1672,18 @@ async function handleDataSourceResourceRequest(
     const result = validatedDataSourceResourceResponse(await handler.call({
       dataSource,
       method: request.method,
-      path: request.params["*"] ?? "",
+      path: wildcardPath(request),
       query,
       headers: sanitizedResourceRequestHeaders(request.headers),
       body: request.body,
       secureJsonData,
     }));
-    if (result.headers) {
-      reply.headers(result.headers);
+    for (const [name, value] of Object.entries(result.headers ?? {})) {
+      if (name.toLowerCase() !== "set-cookie") {
+        reply.header(name, value);
+      }
     }
+    isolateUpstreamResponse(reply);
     return reply.code(result.status ?? 200).send(result.body);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Data-source resource request failed";
@@ -1651,9 +1691,47 @@ async function handleDataSourceResourceRequest(
   }
 }
 
-function dataSourceProxyTarget(baseUrl: string, proxyPath: string, incomingUrl: string, stripDataSourceType = false): URL {
-  if (proxyPath.includes("\\") || proxyPath.includes("\0") || proxyPath.includes("?") || proxyPath.includes("#") ||
-    proxyPath.split("/").some((segment) => segment === "." || segment === "..")) {
+/**
+ * Returns the still-encoded part of a request path that the route's `*` matched. The decoded parameter
+ * cannot be used to build another URL, because decoding turns `%2F` into a separator and `%252e` into `%2e`.
+ */
+function rawWildcardPath(request: FastifyRequest): string {
+  const route = request.routeOptions.url ?? "";
+  if (!route.endsWith("/*")) {
+    return "";
+  }
+  const path = (request.raw.url ?? request.url).split(/[?#]/, 1)[0] ?? "";
+  return path.split("/").slice(route.split("/").length - 1).join("/");
+}
+
+/** Whether a path could climb out of its parent once an upstream server has decoded it, however many times. */
+function hasTraversalSegment(encodedPath: string): boolean {
+  let path = encodedPath;
+  while (true) {
+    // URL parsers drop tabs and line breaks, so `.<tab>.` means `..` to them.
+    if (/[\\\0\t\r\n]/.test(path) || path.split("/").some((segment) => segment === "." || segment === "..")) {
+      return true;
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(path);
+    } catch {
+      return false;
+    }
+    if (decoded === path) {
+      return false;
+    }
+    path = decoded;
+  }
+}
+
+function dataSourceProxyTarget(
+  baseUrl: string,
+  encodedPath: string,
+  incomingUrl: string,
+  stripDataSourceType = false,
+): { url: URL; path: string } {
+  if (hasTraversalSegment(encodedPath)) {
     throw new TypeError("The proxy path is invalid");
   }
   const target = new URL(baseUrl);
@@ -1661,14 +1739,18 @@ function dataSourceProxyTarget(baseUrl: string, proxyPath: string, incomingUrl: 
     throw new TypeError("The data-source URL must be an HTTP or HTTPS URL without embedded credentials");
   }
   const basePath = target.pathname.replace(/\/+$/, "");
-  const normalizedProxyPath = proxyPath.replace(/^\/+/, "");
-  target.pathname = normalizedProxyPath ? `${basePath}/${normalizedProxyPath}` : basePath || "/";
+  const proxyPath = encodedPath.replace(/^\/+/, "");
+  target.pathname = proxyPath ? `${basePath}/${proxyPath}` : basePath || "/";
+  if (proxyPath && !target.pathname.startsWith(`${basePath}/`)) {
+    throw new TypeError("The proxy path is invalid");
+  }
+  const path = decodeURIComponent(target.pathname.slice(basePath.length));
   const incoming = new URL(incomingUrl, "http://grafana.local");
   for (const [name, value] of incoming.searchParams) {
     if (stripDataSourceType && name === "ds_type") continue;
     target.searchParams.append(name, value);
   }
-  return target;
+  return { url: target, path };
 }
 
 function dataSourceProxyRequestHeaders(
@@ -1737,40 +1819,26 @@ function dataSourceProxyResponseHeaders(headers: Headers): Record<string, string
   return result;
 }
 
-function dataSourceProxyRequestBody(body: unknown): BodyInit | undefined {
-  if (body === undefined) {
-    return undefined;
-  }
-  if (typeof body === "string") {
-    return body;
-  }
-  if (body instanceof Uint8Array) {
-    const copy = new Uint8Array(body.byteLength);
-    copy.set(body);
-    return copy.buffer;
-  }
-  return JSON.stringify(body);
+/** Responses from a data source must not be able to run scripts or change cookies in Grafana's own origin. */
+function isolateUpstreamResponse(reply: FastifyReply): void {
+  reply.header("content-security-policy", "sandbox");
+  reply.header("x-content-type-options", "nosniff");
 }
 
-function nodeReadableFromFetchBody(body: Response["body"]): Readable | undefined {
-  if (!body) {
-    return undefined;
-  }
-  const reader = body.getReader();
-  const content = (async function* (): AsyncGenerator<Buffer> {
-    try {
-      while (true) {
-        const chunk = await reader.read();
-        if (chunk.done) {
-          return;
-        }
-        yield Buffer.from(chunk.value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  })();
-  return Readable.from(content, { objectMode: false });
+function dataSourceProxyRequestBody(request: FastifyRequest): BodyInit | undefined {
+  return Buffer.isBuffer(request.body) && request.body.byteLength > 0 ? new Uint8Array(request.body) : undefined;
+}
+
+/**
+ * Registers proxy routes that forward request bodies byte for byte. Clients send formats this server
+ * does not parse, such as form-encoded PromQL and newline-delimited Elasticsearch searches.
+ */
+function registerProxyRoutes(app: FastifyInstance, register: (proxyApp: FastifyInstance) => void): void {
+  app.register(async (proxyApp) => {
+    proxyApp.removeAllContentTypeParsers();
+    proxyApp.addContentTypeParser("*", { parseAs: "buffer" }, (_request, body, done) => done(null, body));
+    register(proxyApp);
+  });
 }
 
 async function handleDataSourceProxyRequest(
@@ -1790,19 +1858,18 @@ async function handleDataSourceProxyRequest(
   if (!dataSource) {
     return reply.code(404).send({ message: "Data source not found" });
   }
-  const proxyPath = request.params["*"] ?? "";
-  if (!proxyRegistry.allows(dataSource.type, request.method, proxyPath)) {
-    return reply.code(403).send({ message: "The request method is not allowed for this data-source route" });
-  }
-
-  let target: URL;
+  let target: { url: URL; path: string };
   try {
-    target = dataSourceProxyTarget(dataSource.url, proxyPath, request.raw.url ?? request.url, stripDataSourceType);
+    target = dataSourceProxyTarget(dataSource.url, rawWildcardPath(request), request.raw.url ?? request.url, stripDataSourceType);
   } catch (error) {
     return reply.code(400).send({ message: error instanceof Error ? error.message : "The data-source URL is invalid" });
   }
+  if (!proxyRegistry.allows(dataSource.type, request.method, target.path)) {
+    return reply.code(403).send({ message: "The request method is not allowed for this data-source route" });
+  }
 
-  if ((request.method === "GET" || request.method === "HEAD") && request.body !== undefined) {
+  const body = dataSourceProxyRequestBody(request);
+  if ((request.method === "GET" || request.method === "HEAD") && body !== undefined) {
     return reply.code(400).send({ message: `${request.method} proxy requests cannot include a body` });
   }
   let secureJsonData: Record<string, string>;
@@ -1812,30 +1879,33 @@ async function handleDataSourceProxyRequest(
     return reply.code(500).send({ message: "Unable to load data-source credentials" });
   }
 
-  let body: BodyInit | undefined;
+  // The timeout covers the wait for a response, not the time a long response takes to stream.
+  const cancellation = new AbortController();
+  const timeout = setTimeout(
+    () => cancellation.abort(new DOMException("The data source did not respond in time", "TimeoutError")),
+    DATA_SOURCE_PROXY_TIMEOUT_MS,
+  );
+  reply.raw.once("close", () => cancellation.abort());
   try {
-    body = dataSourceProxyRequestBody(request.body);
-  } catch {
-    return reply.code(400).send({ message: "The data-source request body could not be serialized" });
-  }
-  try {
-    const upstream = await fetch(target, {
+    const upstream = await fetch(target.url, {
       method: request.method,
       headers: dataSourceProxyRequestHeaders(request, dataSource, secureJsonData),
       ...(body !== undefined ? { body } : {}),
       redirect: "manual",
-      signal: AbortSignal.timeout(30_000),
+      signal: cancellation.signal,
     });
     if (upstream.status === 401) {
       await upstream.body?.cancel();
       return reply.code(400).send({ message: "Authentication to data source failed" });
     }
     reply.headers(dataSourceProxyResponseHeaders(upstream.headers));
-    const responseBody = nodeReadableFromFetchBody(upstream.body);
-    return reply.code(upstream.status).send(responseBody);
+    isolateUpstreamResponse(reply);
+    return reply.code(upstream.status).send(upstream.body ? Readable.fromWeb(upstream.body as WebReadableStream) : undefined);
   } catch (error) {
     const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
     return reply.code(timedOut ? 504 : 502).send({ message: timedOut ? "The data-source request timed out" : "Failed to reach the data source" });
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -2061,8 +2131,10 @@ export function registerDataSourceRoutes(
     if (!requireDataSourceAccess(reply, store, teams, access.identity, dataSource, "query")) return reply;
     return handleDataSourceProxyRequest(request, reply, store, proxyRegistry, access.organizationId, dataSource.type, true);
   };
-  app.all<{ Params: DataSourceParams }>("/api/datasources/proxy/uid/:uid", dataSourceProxyRequest);
-  app.all<{ Params: DataSourceParams }>("/api/datasources/proxy/uid/:uid/*", dataSourceProxyRequest);
+  registerProxyRoutes(app, (proxyApp) => {
+    proxyApp.all<{ Params: DataSourceParams }>("/api/datasources/proxy/uid/:uid", dataSourceProxyRequest);
+    proxyApp.all<{ Params: DataSourceParams }>("/api/datasources/proxy/uid/:uid/*", dataSourceProxyRequest);
+  });
 
   const dataSourceResourceRequest = async (
     request: FastifyRequest<{ Params: DataSourceParams; Querystring: Record<string, unknown>; Body: unknown }>,
@@ -2081,10 +2153,12 @@ export function registerDataSourceRoutes(
   };
   app.all<{ Params: DataSourceParams; Querystring: Record<string, unknown>; Body: unknown }>(
     "/api/datasources/uid/:uid/resources",
+    { config: { keepRepeatedQueryParameters: true } },
     dataSourceResourceRequest,
   );
   app.all<{ Params: DataSourceParams; Querystring: Record<string, unknown>; Body: unknown }>(
     "/api/datasources/uid/:uid/resources/*",
+    { config: { keepRepeatedQueryParameters: true } },
     dataSourceResourceRequest,
   );
 
@@ -2102,7 +2176,6 @@ export function registerDataSourceRoutes(
     }],
   });
   app.get("/apis/datasource.grafana.app/v0alpha1", dataSourceDiscovery);
-  app.get("/apis/datasource.grafana.app/v0alpha1/", dataSourceDiscovery);
 
   app.post<{ Params: DataSourceNamespaceParams; Body: Record<string, unknown> }>(
     "/apis/datasource.grafana.app/v0alpha1/namespaces/:namespace/query",

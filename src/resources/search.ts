@@ -126,49 +126,111 @@ function supportedFields(definition: ResourceDefinition): string[] {
   return ["name", "trigger.interval", "recordingRules", "alertRules", "folderUID"];
 }
 
-function hasUnsafeRegexRepetition(pattern: string): boolean {
-  const groups: number[] = [];
-  let escaped = false;
+interface RegexAlternativeCost {
+  unbounded: number;
+  choices: number;
+}
+
+const maximumRegexUnboundedQuantifiers = 4;
+const maximumRegexChoices = 256;
+const maximumRegexStepsPerValue = 200_000_000;
+const maximumRegexMilliseconds = 1_000;
+
+/** Returns null for a repeated group that can match the same text in several ways. */
+function regexAlternativeCosts(pattern: string): RegexAlternativeCost[] | null {
+  const groups: Array<{ start: number; alternatives: number }> = [];
+  let current: RegexAlternativeCost = { unbounded: 0, choices: 1 };
+  const costs = [current];
   let characterClass = false;
   for (let index = 0; index < pattern.length; index += 1) {
     const character = pattern[index]!;
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
     if (character === "\\") {
-      escaped = true;
+      index += 1;
+    } else if (character === "[" || character === "]") {
+      characterClass = character === "[";
+    } else if (characterClass) {
       continue;
-    }
-    if (character === "[") {
-      characterClass = true;
-      continue;
-    }
-    if (character === "]") {
-      characterClass = false;
-      continue;
-    }
-    if (characterClass) {
-      continue;
-    }
-    if (character === "(") {
-      groups.push(index);
-      continue;
-    }
-    if (character !== ")" || groups.length === 0) {
-      continue;
-    }
-    const groupStart = groups.pop()!;
-    const next = pattern[index + 1];
-    if (next !== "*" && next !== "+" && next !== "{") {
-      continue;
-    }
-    const contents = pattern.slice(groupStart + 1, index);
-    if (/[|+*{]/.test(contents)) {
-      return true;
+    } else if (character === "(") {
+      groups.push({ start: index, alternatives: 1 });
+      if (pattern[index + 1] === "?") {
+        index += 1;
+      }
+    } else if (character === "|") {
+      const group = groups.at(-1);
+      if (group) {
+        group.alternatives += 1;
+      } else {
+        current = { unbounded: 0, choices: 1 };
+        costs.push(current);
+      }
+    } else if (character === ")") {
+      const group = groups.pop();
+      if (!group) {
+        continue;
+      }
+      current.choices *= group.alternatives;
+      const contents = pattern.slice(group.start + 1, index).replace(/^\?:/, "");
+      if (/^[*+{]/.test(pattern.slice(index + 1)) && /[|+*{?]/.test(contents)) {
+        return null;
+      }
+    } else if (character === "*" || character === "+") {
+      current.unbounded += 1;
+      if (pattern[index + 1] === "?") {
+        index += 1;
+      }
+    } else if (character === "?") {
+      current.choices *= 2;
+    } else if (character === "{") {
+      const range = /^\{(\d+)(,?)(\d*)\}\??/.exec(pattern.slice(index));
+      if (range) {
+        if (range[2] && !range[3]) {
+          current.unbounded += 1;
+        } else if (range[2]) {
+          current.choices *= Math.max(1, Number(range[3]) - Number(range[1]) + 1);
+        }
+        index += range[0].length - 1;
+      }
     }
   }
-  return false;
+  return costs;
+}
+
+/**
+ * Compiles a pattern that must match the whole value. RegExp backtracks, so a pattern that could
+ * take polynomial or exponential time on a stored value is refused instead of blocking the server.
+ */
+function searchRegexMatcher(pattern: string, flags = ""): (value: string) => boolean {
+  const field = "where.regex.pattern";
+  const costs = regexAlternativeCosts(pattern);
+  if (!costs || /(?:\(\?[=!<]|\\[1-9]|\\k<)/.test(pattern)) {
+    invalidQuery("where.regex.pattern uses unsupported regular-expression syntax", field);
+  }
+  if (costs.some(({ unbounded, choices }) => unbounded > maximumRegexUnboundedQuantifiers || choices > maximumRegexChoices)) {
+    invalidQuery("where.regex.pattern has too many quantifiers or alternatives", field);
+  }
+  let expression: RegExp;
+  try {
+    expression = new RegExp(`^(?:${pattern})$`, flags);
+  } catch {
+    invalidQuery("where.regex.pattern is invalid", field);
+  }
+  let elapsed = 0;
+  return (value) => {
+    const steps = costs.reduce((total, { unbounded, choices }) => {
+      let ways = choices;
+      for (let quantifier = 1; quantifier <= unbounded; quantifier += 1) {
+        ways *= (value.length + 1) / quantifier;
+      }
+      return total + ways;
+    }, 0);
+    if (steps > maximumRegexStepsPerValue || elapsed > maximumRegexMilliseconds) {
+      invalidQuery("where.regex.pattern is too expensive for the stored values", field);
+    }
+    const started = performance.now();
+    const matched = expression.test(value);
+    elapsed += performance.now() - started;
+    return matched;
+  };
 }
 
 function scalarString(value: unknown): string | undefined {
@@ -297,10 +359,6 @@ function predicate(value: unknown, definition: ResourceDefinition, depth = 0): S
         leaf.pattern.length > 256 || (leaf.negate !== undefined && typeof leaf.negate !== "boolean")) {
       invalidQuery("where.regex requires a supported field and pattern", "where.regex");
     }
-    if (/(?:\(\?[=!<]|\\[1-9]|\\k<)/.test(leaf.pattern) || hasUnsafeRegexRepetition(leaf.pattern)) {
-      invalidQuery("where.regex.pattern uses unsupported regular-expression syntax", "where.regex.pattern");
-    }
-    let expression: RegExp;
     let labelName: string | undefined;
     let labelPattern = leaf.pattern;
     const isAlertingRule = definition.resource === "alertrules" || definition.resource === "recordingrules";
@@ -314,27 +372,22 @@ function predicate(value: unknown, definition: ResourceDefinition, depth = 0): S
       if (labelPattern.startsWith("(?i)")) {
         labelPattern = labelPattern.slice(4);
       }
-      if (/(?:\(\?[=!<]|\\[1-9]|\\k<)/.test(labelPattern) || hasUnsafeRegexRepetition(labelPattern)) {
-        invalidQuery("where.regex.pattern uses unsupported regular-expression syntax", "where.regex.pattern");
-      }
     }
-    try {
-      expression = new RegExp(`^(?:${labelPattern})$`,
-        isAlertingRule && leaf.field === "labels" && leaf.pattern.startsWith("(?i)") ? "i" : "");
-    } catch {
-      invalidQuery("where.regex.pattern is invalid", "where.regex.pattern");
-    }
+    const matchesPattern = searchRegexMatcher(
+      labelPattern,
+      isAlertingRule && leaf.field === "labels" && leaf.pattern.startsWith("(?i)") ? "i" : "",
+    );
     return {
       text: false,
       matches: (resource) => {
         if (labelName !== undefined) {
           const labels = asRecord(searchValue(definition, resource, "labels"));
           const value = typeof labels?.[labelName] === "string" ? labels[labelName] as string : "";
-          const matched = expression.test(value);
+          const matched = matchesPattern(value);
           return leaf.negate === true ? !matched : matched;
         }
         const value = searchValue(definition, resource, leaf.field as string);
-        const matched = typeof value === "string" && expression.test(value);
+        const matched = typeof value === "string" && matchesPattern(value);
         return leaf.negate === true ? !matched : matched;
       },
     };
@@ -998,7 +1051,8 @@ function globalSearchEntries(
     }
   }
   const resourceVersion = pages[0]?.resourceVersion ?? "0";
-  const folderDefinition = definitions.find((definition) => definition.group === "folder.grafana.app" && definition.resource === "folders");
+  const folderIndex = definitions.findIndex((definition) => definition.group === "folder.grafana.app" && definition.resource === "folders");
+  const folders = new Map(pages[folderIndex]?.items.map((folder) => [folder.metadata.name, folder]));
   const folderTreeFor = (definition: ResourceDefinition, resource: ApiResource): string[] => {
     const names = new Set<string>();
     let folderName = resourceFolderName(resource) || "general";
@@ -1010,7 +1064,7 @@ function globalSearchEntries(
     while (folderName && folderName !== "general" && !visited.has(folderName)) {
       names.add(folderName);
       visited.add(folderName);
-      const folder = folderDefinition ? store.get(folderDefinition, namespace, folderName) : null;
+      const folder = folders.get(folderName);
       folderName = folder ? stringAnnotation(folder, "grafana.app/folder") ?? "general" : "general";
     }
     names.add("general");
@@ -1167,20 +1221,12 @@ function globalSearchPredicate(value: unknown, depth = 0): { matches: (entry: Gl
     if (field === "title") {
       globalSearchBadRequest("Regular-expression search is not supported for the case-losing title field", "where.regex.field");
     }
-    if (/(?:\(\?[=!<]|\\[1-9]|\\k<)/.test(leaf.pattern) || hasUnsafeRegexRepetition(leaf.pattern)) {
-      globalSearchInvalid("where.regex.pattern uses unsupported regular-expression syntax", "where.regex.pattern");
-    }
-    let expression: RegExp;
-    try {
-      expression = new RegExp(`^(?:${leaf.pattern})$`);
-    } catch {
-      globalSearchInvalid("where.regex.pattern is invalid", "where.regex.pattern");
-    }
+    const matchesPattern = searchRegexMatcher(leaf.pattern);
     return {
       matches: (entry) => {
         const fieldValue = globalSearchFieldValue(entry, field);
         const values = Array.isArray(fieldValue) ? fieldValue : [fieldValue];
-        const matched = values.some((value) => typeof value === "string" && expression.test(value));
+        const matched = values.some((value) => typeof value === "string" && matchesPattern(value));
         return leaf.negate === true ? !matched : matched;
       },
       text: false,
