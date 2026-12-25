@@ -1,7 +1,7 @@
 # Grafana TypeScript
 
 Node.js 22.14.0+ · [`npm install grafana-typescript`][lh-pkg] ·
-[Ecosystem][lh-hub]
+[Features](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/FEATURES.md) · [Ecosystem][lh-hub]
 
 Grafana TypeScript brings Grafana-compatible server APIs, SQLite-backed state, and dashboard resource modeling to a TypeScript server. Its implementation follows versioned Grafana specifications and source references.
 
