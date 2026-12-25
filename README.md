@@ -19,6 +19,16 @@ npx grafana-typescript
 
 The server listens on port `3000` of every network interface and signs in with `admin` / `admin` by default. Set `GRAFANA_TYPESCRIPT_ADMIN_PASSWORD` before the first start, or change the password afterwards, before anyone else can reach the port. Run `npx grafana-typescript --help` for the command-line options.
 
+## Size query responses
+
+`maxDataPoints` tells the data source how many points the panel can display.
+The query route defaults to 100. Each plugin decides how to sample its data.
+The built-in random walk table uses the smallest of `maxDataPoints`, its own
+point ceiling and the number of intervals in the requested time range.
+A one-minute range with a one-second interval and `maxDataPoints: 20` yields
+at most 20 points. Check the returned frame lengths when enforcing a
+response budget across multiple queries or plugins.
+
 ## Development
 
 ```sh
