@@ -1,13 +1,21 @@
 {
   "name": "grafana-typescript",
   "version": "0.1.0",
-  "description": "A TypeScript implementation of the Grafana platform",
+  "description": "Manage dashboards with a TypeScript server that supports Grafana APIs and stores data in SQLite.",
+  "keywords": [
+    "grafana",
+    "dashboards",
+    "observability",
+    "typescript",
+    "grafana-api",
+    "monitoring"
+  ],
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/grafana-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/grafana-typescript#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/grafana-typescript",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/grafana-typescript/issues"
   },
