@@ -5,48 +5,12 @@ export {
   loadConfig,
   type GrafanaConfig,
 } from "./config.js";
-export type { HealthDatabase } from "./database/database.js";
-export { SqliteDatabase } from "./database/sqlite-database.js";
+export * from "./storage-api.js";
+
 export { DatabaseHealth } from "./health/database-health.js";
-export {
-  DataSourceStore,
-  DataSourceStoreError,
-  type DataSourceAccessGrant,
-  type DataSourceAccessGrantInput,
-  type DataSourceAccessSubject,
-  type DataSourceInput,
-  type DataSourcePermission,
-  type DataSourceRecord,
-} from "./datasources/store.js";
-export { createDefaultDataSourcePluginRegistry, DataSourcePluginRegistry } from "./datasources/plugins.js";
-export {
-  createDefaultDataSourceHealthRegistry,
-  DataSourceHealthRegistry,
-  type DataSourceHealthCheckContext,
-  type DataSourceHealthCheckResult,
-  type DataSourceHealthChecker,
-} from "./datasources/health.js";
-export {
-  DataSourceResourceRegistry,
-  type DataSourceResourceRequestContext,
-  type DataSourceResourceResponse,
-  type DataSourceResourceHandler,
-} from "./datasources/plugin-resources.js";
-export {
-  createDefaultDataSourceProxyRegistry,
-  DataSourceProxyRegistry,
-  type DataSourceProxyRouteRule,
-} from "./datasources/proxy.js";
-export {
-  createDefaultDataSourceQueryRegistry,
-  DataSourceQueryRegistry,
-  type DataFrame,
-  type DataFrameField,
-  type DataSourceQuery,
-  type DataSourceQueryExecutionContext,
-  type DataSourceQueryExecutionResult,
-  type DataSourceQueryExecutor,
-} from "./datasources/query.js";
+
+export * from "./plugins-api.js";
+
 export type { HealthResponse } from "./health/health-response.js";
 export {
   AuthenticationService,
@@ -59,36 +23,7 @@ export {
 export { registerIdentityRoutes } from "./identity/routes.js";
 export type { EmailUpdateAction, UserEmailVerificationProvider } from "./identity/email-update-verification.js";
 export { registerTeamRoutes } from "./identity/team-routes.js";
-export {
-  ServiceAccountStore,
-  ServiceAccountStoreError,
-  type CreatedServiceAccountToken,
-  type ServiceAccountIdentity,
-  type ServiceAccountRole,
-  type ServiceAccountRecord,
-  type ServiceAccountToken,
-} from "./identity/service-account-store.js";
-export {
-  UserStore,
-  UserStoreError,
-  type CreateUserOptions,
-  type InitialAdminOptions,
-  type OrganizationRole,
-  type OrganizationUser,
-  type UserIdentity,
-  type UserOrganization,
-  type UserProfile,
-  type UserSession,
-  type UserSearchPage,
-} from "./identity/user-store.js";
-export {
-  TeamStore,
-  TeamStoreError,
-  type TeamMember,
-  type TeamPermission,
-  type TeamRecord,
-  type TeamResourceInput,
-} from "./identity/team-store.js";
+
 export {
   registerResourceRoutes,
   dashboardDefinition,

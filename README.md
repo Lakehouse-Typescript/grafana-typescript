@@ -29,6 +29,14 @@ A one-minute range with a one-second interval and `maxDataPoints: 20` yields
 at most 20 points. Check the returned frame lengths when enforcing a
 response budget across multiple queries or plugins.
 
+## Choose an entry point
+
+Use `createGrafanaApp` from `grafana-typescript` to run the application.
+Import `DataSourcePluginRegistry`, `DataSourceQueryRegistry` and the `DataSourceQueryExecutor`
+type from `grafana-typescript/plugins` to develop a data source.
+Import `SqliteDatabase`, `DataSourceStore` and the identity stores from
+`grafana-typescript/storage` for persistence. The code that opens the database owns its lifetime.
+
 ## Development
 
 ```sh
