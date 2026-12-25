@@ -1,6 +1,6 @@
 {
   "name": "grafana-typescript",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Manage dashboards with a TypeScript server that supports Grafana APIs and stores data in SQLite.",
   "keywords": [
     "grafana",
