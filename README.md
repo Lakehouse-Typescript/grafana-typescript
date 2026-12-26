@@ -12,13 +12,16 @@ The current source reference is Grafana `13.4.0-pre` at commit `245bff35ca89776c
 
 ## Quick start
 
+The installed command is `grafana`. Its aliases are `grafana-ts` and `grafana-typescript`.
+
 Use Node.js 22.14 or newer.
 
 ```sh
-npx grafana-typescript
+npm install grafana-typescript
+npx grafana
 ```
 
-The server listens on port `3000` of every network interface and signs in with `admin` / `admin` by default. Set `GRAFANA_TYPESCRIPT_ADMIN_PASSWORD` before the first start, or change the password afterwards, before anyone else can reach the port. Run `npx grafana-typescript --help` for the command-line options.
+The server listens on port `3000` of every network interface and signs in with `admin` / `admin` by default. Set `GRAFANA_TYPESCRIPT_ADMIN_PASSWORD` before the first start, or change the password afterwards, before anyone else can reach the port. Run `npx grafana --help` for the command-line options.
 
 ## Size query responses
 

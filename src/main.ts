@@ -4,7 +4,12 @@ import { parseArgs } from "node:util";
 
 import { startGrafanaServer } from "./server.js";
 
-const usage = `Usage: grafana-typescript [options]
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === "grafana-ts" || invokedName === "grafana-typescript"
+  ? invokedName
+  : "grafana";
+
+const usage = `Usage: ${cliName} [options]
 
 Starts the server. Configure it with GRAFANA_TYPESCRIPT_* environment variables, which the README lists.
 

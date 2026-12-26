@@ -96,7 +96,7 @@ test("closes SQLite and preserves the listen error when the configured port is o
 });
 
 test("closes the server cleanly after SIGTERM", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "grafana-typescript-signal-"));
+  const directory = await mkdtemp(join(tmpdir(), "grafana-signal-"));
   const child = spawn(process.execPath, ["--import", "tsx", "src/main.ts"], {
     cwd: process.cwd(),
     env: {
@@ -153,7 +153,7 @@ test("closes the server cleanly after SIGTERM", async () => {
 });
 
 test("serves the health API over HTTP with persistent SQLite storage", async (context) => {
-  const directory = await mkdtemp(join(tmpdir(), "grafana-typescript-"));
+  const directory = await mkdtemp(join(tmpdir(), "grafana-"));
   const app = await startGrafanaServer({
     server: { host: "127.0.0.1", port: 0 },
     database: { path: join(directory, "grafana.db") },
@@ -222,7 +222,7 @@ test("describes itself on the command line without starting a server", async () 
 
   const [help, version, unknown] = await Promise.all([runCli("--help"), runCli("-v"), runCli("--prot", "80")]);
   assert.equal(help.code, 0, help.stderr);
-  assert.match(help.stdout, /^Usage: grafana-typescript/);
+  assert.match(help.stdout, /^Usage: grafana/);
   assert.deepEqual(version, { code: 0, stdout: `${packageVersion}\n`, stderr: "" });
   assert.equal(unknown.code, 1);
   assert.match(unknown.stderr, /--prot/);
