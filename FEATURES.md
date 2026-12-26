@@ -1,4 +1,6 @@
-# Grafana features
+# Grafana TypeScript features
+
+[Quick start](README.md#quick-start) · [grafana-typescript](README.md)
 
 ## Manage dashboards
 

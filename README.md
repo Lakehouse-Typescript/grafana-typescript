@@ -1,8 +1,8 @@
-# Grafana TypeScript
+# Grafana TypeScript — Dashboard management APIs
 
-Node.js 22.14.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Create and manage dashboards through Grafana-compatible APIs on a TypeScript server backed by SQLite. Use typed dashboard resources to work with the versioned Grafana specifications and API models.
 
-Grafana TypeScript brings Grafana-compatible server APIs, SQLite-backed state, and dashboard resource modeling to a TypeScript server. Its implementation follows versioned Grafana specifications and source references.
+Node.js 22.14.0+ · [`grafana-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/FEATURES.md) · [Entry points](#choose-an-entry-point) · [Development](#development) · [License](LICENSE)
 
