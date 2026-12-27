@@ -462,6 +462,17 @@ Send `X-Grafana-Org-Id` to use another organization for a single request. It acc
 
 Five failed sign-ins for one login within five minutes block further attempts for that login until the five minutes have passed, as in Grafana. Set `GRAFANA_TYPESCRIPT_DISABLE_BRUTE_FORCE_LOGIN_PROTECTION=true` to turn this off.
 
+### Check Live connection capacity
+
+Open connections up to the configured limit, close one and reuse its slot.
+The Live fixtures also check the outbound queue limit with a slow WebSocket
+consumer.
+
+```sh
+node --import tsx --import ./test/support/fast-passwords.ts --test \
+  test/live-api.test.ts
+```
+
 ## Configuration
 
 On/off settings accept `true`, `1`, `t`, `yes`, `y`, and `on`, or `false`, `0`, `f`, `no`, `n`, and `off`, in any letter case. The server does not start with any other value.
