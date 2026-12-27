@@ -177,6 +177,11 @@ export class AlertingConfigSyncWorker {
     this.timer.unref();
   }
 
+  /** Calls `stop()` at the end of a `using` scope. */
+  [Symbol.dispose](): void {
+    this.stop();
+  }
+
   stop(): void {
     if (this.timer) {
       clearInterval(this.timer);

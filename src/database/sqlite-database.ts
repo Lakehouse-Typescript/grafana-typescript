@@ -64,6 +64,11 @@ export class SqliteDatabase implements HealthDatabase {
     return statement;
   }
 
+  /** Calls `close()` at the end of a `using` scope. */
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
   close(): void {
     this.statements.clear();
     if (this.connection.open) {

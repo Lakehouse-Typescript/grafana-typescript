@@ -60,6 +60,15 @@ type from `grafana-typescript/plugins` to develop a data source.
 Import `SqliteDatabase`, `DataSourceStore` and the identity stores from
 `grafana-typescript/storage` for persistence. The code that opens the database owns its lifetime.
 
+## Resource cleanup
+
+Use `using` with `SqliteDatabase` to call `close()` on scope exit. Use `await using`
+with `AlertRuleEvaluator` to call `stop()` on scope exit. Use `using` with
+`AlertingConfigSyncWorker` to call `stop()` on scope exit.
+
+Declare the database before the workers so evaluation and configuration sync stop before
+the database closes.
+
 ## Development
 
 ```sh

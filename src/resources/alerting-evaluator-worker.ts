@@ -381,6 +381,11 @@ export class AlertRuleEvaluator {
     this.timer.unref();
   }
 
+  /** Calls `stop()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
+  }
+
   /**
    * Aborts running evaluations at once; none of them writes state after this call.
    * The promise resolves when their provider calls have settled or the shutdown timeout has passed.
