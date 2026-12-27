@@ -18,10 +18,16 @@ Use Node.js 22.14 or newer.
 
 ```sh
 npm install grafana-typescript
-npx grafana
+GRAFANA_TYPESCRIPT_HOST=127.0.0.1 npx grafana
 ```
 
-The server listens on port `3000` of every network interface and signs in with `admin` / `admin` by default. Set `GRAFANA_TYPESCRIPT_ADMIN_PASSWORD` before the first start, or change the password afterwards, before anyone else can reach the port. Run `npx grafana --help` for the command-line options.
+Check the server from another terminal with
+`curl --fail http://127.0.0.1:3000/api/health`. Look for `"database":"ok"`
+alongside the version and commit.
+
+This example binds to loopback. The default account is `admin` / `admin`.
+Set `GRAFANA_TYPESCRIPT_ADMIN_PASSWORD` before the first start to choose
+your own password. Run `npx grafana --help` for the command-line options.
 
 ## Size query responses
 
