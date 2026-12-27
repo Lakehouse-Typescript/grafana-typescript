@@ -508,6 +508,34 @@ function joinedLabels(left: Record<string, string>, right: Record<string, string
   return undefined;
 }
 
+function mathJoinCandidates(left: MathDatum[], right: MathDatum[]): (datum: MathDatum) => MathDatum[] {
+  if (left.length <= 1 || right.length <= 1) {
+    return () => right;
+  }
+
+  // A subset match must agree on every label present throughout both inputs.
+  // Keep the full subset check for labels that occur on only some series.
+  const sharedKeys = Object.keys(left[0]!.labels).filter((key) =>
+    left.every(({ labels }) => Object.hasOwn(labels, key)) && right.every(({ labels }) => Object.hasOwn(labels, key)),
+  );
+  if (sharedKeys.length === 0) {
+    return () => right;
+  }
+
+  const joinKey = ({ labels }: MathDatum): string => JSON.stringify(sharedKeys.map((key) => labels[key]));
+  const groups = new Map<string, MathDatum[]>();
+  for (const datum of right) {
+    const key = joinKey(datum);
+    const group = groups.get(key);
+    if (group) {
+      group.push(datum);
+    } else {
+      groups.set(key, [datum]);
+    }
+  }
+  return (datum) => groups.get(joinKey(datum)) ?? [];
+}
+
 function datumValueAt(datum: MathDatum, index: number): MathValue {
   return datum.values[index] ?? null;
 }
@@ -593,9 +621,10 @@ function evaluateMathAst(node: MathNode, inputs: Map<string, EvaluationSeries[]>
   }
   const left = evaluateMathAst(node.left, inputs);
   const right = evaluateMathAst(node.right, inputs);
+  const candidates = mathJoinCandidates(left, right);
   const output: MathDatum[] = [];
   for (const leftDatum of left) {
-    for (const rightDatum of right) {
+    for (const rightDatum of candidates(leftDatum)) {
       const labels = joinedLabels(leftDatum.labels, rightDatum.labels);
       if (labels !== undefined) {
         output.push(binaryMathDatum(leftDatum, rightDatum, node.operator, labels));
@@ -619,15 +648,6 @@ function mathSeries(node: MathNode, dependencies: string[], inputs: Map<string, 
     values,
     ...(times === undefined ? {} : { times }),
   }));
-}
-
-function seriesForLabel(series: EvaluationSeries[], labels: Record<string, string>): EvaluationSeries | undefined {
-  const key = labelsKey(labels);
-  const exact = series.find((item) => labelsKey(item.labels) === key);
-  if (exact) {
-    return exact;
-  }
-  return series.length === 1 && Object.keys(series[0]?.labels ?? {}).length === 0 ? series[0] : undefined;
 }
 
 function expressionReference(value: unknown, field: string): string {
@@ -1145,8 +1165,44 @@ function expressionEntry(refId: string, value: unknown): ExpressionEntry {
   throw new TypeError(`Alert expression type ${expressionType} is not supported`);
 }
 
-function lastValue(item: EvaluationSeries | undefined): number | null {
-  return item?.values.at(-1) ?? null;
+function lastValue(item: EvaluationSeries): number | null {
+  return item.values.at(-1) ?? null;
+}
+
+function addExpressionValues(
+  instances: Map<string, AlertInstanceEvaluation>,
+  refId: string,
+  series: EvaluationSeries[],
+): void {
+  const setValue = (instance: AlertInstanceEvaluation, value: number | null): void => {
+    if (value !== null && Number.isFinite(value)) {
+      instance.values ??= {};
+      instance.values[refId] = value;
+    }
+  };
+  const first = series[0];
+  if (series.length === 1 && first && Object.keys(first.labels).length === 0) {
+    const value = lastValue(first);
+    for (const instance of instances.values()) {
+      setValue(instance, value);
+    }
+    return;
+  }
+
+  // The first matching series wins, even if its last value is missing.
+  const matched = new Set<string>();
+  for (const item of series) {
+    const key = labelsKey(item.labels);
+    const instance = instances.get(key);
+    if (!instance || matched.has(key)) {
+      continue;
+    }
+    matched.add(key);
+    setValue(instance, lastValue(item));
+    if (matched.size === instances.size) {
+      break;
+    }
+  }
 }
 
 function redactSecrets(message: string, secureJsonData: Record<string, string>): string {
@@ -1309,8 +1365,9 @@ export class DataSourceAlertRuleEvaluationProvider implements AlertRuleEvaluatio
         ...(warnings.length > 0 ? { warnings } : {}),
       };
     }
-    const instances: AlertInstanceEvaluation[] = [];
+    const instances = new Map<string, AlertInstanceEvaluation>();
     const seen = new Set<string>();
+    const hasStaticLabels = Object.keys(staticLabels).length > 0;
     for (const item of sourceSeries) {
       const labels = { ...item.labels, ...staticLabels };
       const key = labelsKey(labels);
@@ -1319,20 +1376,16 @@ export class DataSourceAlertRuleEvaluationProvider implements AlertRuleEvaluatio
       }
       seen.add(key);
       const value = lastValue(item);
-      const values: Record<string, number> = {};
-      for (const entry of entries) {
-        const result = lastValue(seriesForLabel(evaluated.get(entry.refId) ?? [], item.labels));
-        if (result !== null && Number.isFinite(result)) {
-          values[entry.refId] = result;
-        }
-      }
-      instances.push({
+      // Rule labels affect instance identity, but expression values match the original query labels.
+      instances.set(hasStaticLabels ? labelsKey(item.labels) : key, {
         labels,
         state: value === null || !Number.isFinite(value) ? "NoData" : value > 0 ? "Alerting" : "Normal",
-        ...(Object.keys(values).length > 0 ? { values } : {}),
       });
     }
-    return { instances, ...(warnings.length > 0 ? { warnings } : {}) };
+    for (const { refId } of entries) {
+      addExpressionValues(instances, refId, evaluated.get(refId) ?? []);
+    }
+    return { instances: [...instances.values()], ...(warnings.length > 0 ? { warnings } : {}) };
   }
 
   private async evaluateDataSourceQuery(

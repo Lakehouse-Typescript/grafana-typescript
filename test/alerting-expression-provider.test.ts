@@ -1089,6 +1089,65 @@ test("math joins subset labels through chained operations and preserves shared t
   ]);
 });
 
+test("math keeps subset matches in input order and uses original labels for expression values", async (context) => {
+  const { dataSources } = await stores(context);
+  const queryRegistry = new DataSourceQueryRegistry().register("mock-metrics", {
+    execute({ query }) {
+      const values = query.refId === "A"
+        ? [
+          { labels: { host: "a" }, value: 10 },
+          { labels: { host: "b", region: "east" }, value: 20 },
+        ]
+        : [
+          { labels: { host: "b", region: "west" }, value: 100 },
+          { labels: { host: "a", region: "south" }, value: 1 },
+          { labels: { host: "b", region: "east" }, value: 30 },
+          { labels: { host: "a", region: "north" }, value: 3 },
+        ];
+      return { frames: [labelledTimeSeriesFrame(query.refId, values, [1_000])] };
+    },
+  });
+  const provider = new DataSourceAlertRuleEvaluationProvider({ dataSources, queryRegistry });
+  const query = { datasourceUID: "metrics", relativeTimeRange: { from: "5m", to: "0" }, model: {} };
+  const expressions = {
+    A: query,
+    B: query,
+    C: { model: { type: "math", expression: "2" } },
+    D: { source: true, model: { type: "math", expression: "$A - $B + $C" } },
+  };
+
+  const result = await provider.evaluate(evaluationContext(alertRule(expressions, { host: "fixed" })));
+  assert.deepEqual(result.instances, [
+    { labels: { host: "fixed", region: "south" }, state: "Alerting", values: { B: 1, C: 2, D: 11 } },
+    { labels: { host: "fixed", region: "north" }, state: "Alerting", values: { B: 3, C: 2, D: 9 } },
+    { labels: { host: "fixed", region: "east" }, state: "Normal", values: { A: 20, B: 30, C: 2, D: -8 } },
+  ]);
+  await assert.rejects(provider.evaluate(evaluationContext(alertRule(expressions, { region: "fixed" }))), /duplicate label sets/);
+});
+
+test("alert values keep the first matching series even when its last sample is not finite", async (context) => {
+  const { dataSources } = await stores(context);
+  const queryRegistry = new DataSourceQueryRegistry().register("mock-metrics", {
+    execute({ query }) {
+      const values = query.refId === "A"
+        ? [
+          { host: "a", value: Number.NaN }, { host: "a", value: 1 },
+          { host: "b", value: 2 }, { host: "b", value: 3 },
+        ]
+        : [{ host: "b", value: 10 }, { host: "a", value: 20 }, { host: "c", value: 30 }];
+      return { frames: [timeSeriesFrame(query.refId, values)] };
+    },
+  });
+  const provider = new DataSourceAlertRuleEvaluationProvider({ dataSources, queryRegistry });
+  const query = { datasourceUID: "metrics", relativeTimeRange: { from: "5m", to: "0" }, model: {} };
+  const result = await provider.evaluate(evaluationContext(alertRule({ A: query, B: { ...query, source: true } })));
+  assert.deepEqual(result.instances, [
+    { labels: { host: "b" }, state: "Alerting", values: { A: 2, B: 10 } },
+    { labels: { host: "a" }, state: "Alerting", values: { B: 20 } },
+    { labels: { host: "c" }, state: "Alerting", values: { B: 30 } },
+  ]);
+});
+
 test("math combines incompatible singleton labels and strips the output labels", async (context) => {
   const { dataSources } = await stores(context);
   const queryRegistry = new DataSourceQueryRegistry().register("mock-metrics", {
