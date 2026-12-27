@@ -25,6 +25,19 @@ Check the server from another terminal with
 `curl --fail http://127.0.0.1:3000/api/health`. Look for `"database":"ok"`
 alongside the version and commit.
 
+For a repeatable startup check, read the database status directly. The
+command prints `ok` when SQLite is ready and exits with status 1 if the
+health check reports a different status.
+
+```sh
+node --input-type=module <<'JS'
+const response = await fetch('http://127.0.0.1:3000/api/health');
+const { database } = await response.json();
+console.log(database);
+if (!response.ok || database !== 'ok') process.exitCode = 1;
+JS
+```
+
 This example binds to loopback. The default account is `admin` / `admin`.
 Set `GRAFANA_TYPESCRIPT_ADMIN_PASSWORD` before the first start to choose
 your own password. Run `npx grafana --help` for the command-line options.
