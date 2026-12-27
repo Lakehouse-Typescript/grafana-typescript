@@ -310,3 +310,4 @@ export {
 export type { SecureValueReference } from "./resources/resource-store.js";
 export { startGrafanaServer } from "./server.js";
 export { LocalProvisioningActionProvider } from "./resources/local-provisioning.js";
+export { isResourceStoreError } from "./error-definitions.js";

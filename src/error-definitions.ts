@@ -57,3 +57,19 @@ export class DataSourceStoreError extends Error {
     this.name = 'DataSourceStoreError';
   }
 }
+
+/** Match ResourceStoreError and optionally narrow its statusCode. */
+export function isResourceStoreError<
+  Value extends ResourceStoreError['statusCode'],
+>(
+  error: unknown, status: Value, ...others: Value[]
+): error is ResourceStoreError & { readonly statusCode: Value };
+export function isResourceStoreError(
+  error: unknown, ...statuses: ResourceStoreError['statusCode'][]
+): error is ResourceStoreError;
+export function isResourceStoreError(
+  error: unknown, ...statuses: ResourceStoreError['statusCode'][]
+): error is ResourceStoreError {
+  return error instanceof ResourceStoreError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}

@@ -69,6 +69,13 @@ with `AlertRuleEvaluator` to call `stop()` on scope exit. Use `using` with
 Declare the database before the workers so evaluation and configuration sync stop before
 the database closes.
 
+## Narrow caught errors
+
+Import `isResourceStoreError` from `grafana-typescript` or
+`grafana-typescript/errors`. `isResourceStoreError(error, 409)` narrows
+`error.statusCode` to `409`. Pass several values to match any of them, or just
+`error` to match the class.
+
 ## Development
 
 ```sh
