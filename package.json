@@ -28,6 +28,8 @@
     "grafana-ts": "dist/main.js",
     "grafana-typescript": "dist/main.js"
   },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     "./errors": {
       "types": "./dist/error-catalog.d.ts",

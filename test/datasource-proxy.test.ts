@@ -90,6 +90,21 @@ function answerOk(_request: IncomingMessage, response: ServerResponse): void {
   response.end("ok");
 }
 
+test("proxy reports upstream authentication failures even when cleanup fails", async (context) => {
+  const { app, prometheus } = await createProxyApp(context, answerOk);
+  let canceled = false;
+  const body = new ReadableStream({
+    cancel() { canceled = true; throw new Error("cleanup failed"); },
+  });
+  context.mock.method(globalThis, "fetch", async () => new Response(body, { status: 401 }));
+  const response = await app.inject({
+    method: "GET", url: `/api/datasources/proxy/uid/${prometheus.uid}/query`, headers: { authorization },
+  });
+  assert.equal(response.statusCode, 400);
+  assert.equal(response.json().message, "Authentication to data source failed");
+  assert.equal(canceled, true);
+});
+
 test("keeps proxied paths below the data-source URL", async (context) => {
   const { app, requests, prometheus } = await createProxyApp(context, answerOk);
   for (const path of [

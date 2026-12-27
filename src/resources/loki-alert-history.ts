@@ -322,6 +322,7 @@ export async function queryLokiAlertHistory(
     throw failedHistoryQuery();
   }
   if (!response.ok) {
+    void response.body?.cancel().catch(() => undefined);
     throw failedHistoryQuery();
   }
   let body: unknown;

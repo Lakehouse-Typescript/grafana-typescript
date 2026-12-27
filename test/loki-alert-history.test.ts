@@ -8,6 +8,7 @@ import { SqliteDatabase } from "../src/database/sqlite-database.js";
 import { ServiceAccountStore } from "../src/identity/service-account-store.js";
 import { UserStore } from "../src/identity/user-store.js";
 import { ResourceStore } from "../src/resources/resource-store.js";
+import { queryLokiAlertHistory } from "../src/resources/loki-alert-history.js";
 
 function createConfig(lokiUrl: string): GrafanaConfig {
   return {
@@ -94,6 +95,17 @@ async function listen(server: Server): Promise<number> {
   }
   return address.port;
 }
+
+test("a failed Loki query discards the response and keeps the query error", async (context) => {
+  let canceled = false;
+  const body = new ReadableStream({
+    cancel() { canceled = true; throw new Error("cleanup failed"); },
+  });
+  context.mock.method(globalThis, "fetch", async () => new Response(body, { status: 503 }));
+  const config = createConfig("http://localhost").alerting!.stateHistoryLoki!;
+  await assert.rejects(queryLokiAlertHistory(config, 1, { limit: 10 }), /Failed to get alert history/);
+  assert.equal(canceled, true);
+});
 
 test("reads and formats Loki alert history through the legacy annotations API", async (context) => {
   const eventTime = Date.parse("2026-12-20T10:30:00Z");

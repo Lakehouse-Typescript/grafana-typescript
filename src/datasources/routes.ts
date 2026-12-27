@@ -1895,7 +1895,7 @@ async function handleDataSourceProxyRequest(
       signal: cancellation.signal,
     });
     if (upstream.status === 401) {
-      await upstream.body?.cancel();
+      void upstream.body?.cancel().catch(() => undefined);
       return reply.code(400).send({ message: "Authentication to data source failed" });
     }
     reply.headers(dataSourceProxyResponseHeaders(upstream.headers));
