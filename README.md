@@ -2,7 +2,7 @@
 
 Create dashboards, manage alerts and stream live data through Grafana-compatible APIs. The TypeScript server stores dashboard resources and settings in SQLite.
 
-Node.js 22.14+ · [`grafana-typescript` on npm](https://www.npmjs.com/package/grafana-typescript) · [Features](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.14+ · [`grafana-typescript` on npm](https://www.npmjs.com/package/grafana-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 

@@ -15,7 +15,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/grafana-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/grafana-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/grafana-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/grafana-typescript/issues"
   },
@@ -52,6 +52,8 @@
   "files": [
     "dist/",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "docs/",
     "LICENSE"
   ],
