@@ -17,4 +17,4 @@
 - Start an app with `createGrafanaApp` and persist resource state in SQLite.
 - Pass an existing database through the storage API and manage its lifetime in your application.
 
-[Choose an entry point](README.md#choose-an-entry-point) · [Resource APIs](README.md#resource-apis) · [Alerting resources](README.md#alerting-resources) · [Annotation resources](README.md#annotation-resources)
+[Choose an entry point](GUIDE.md#choose-an-entry-point) · [Resource APIs](RESOURCES.md#resource-apis) · [Alerting resources](RESOURCES.md#alerting-resources) · [Annotation resources](RESOURCES.md#annotation-resources)
