@@ -1,4 +1,4 @@
-import { createGrafanaApp } from "./app.js";
+import { createGrafanaApp, type GrafanaAppOptions } from "./app.js";
 import { loadConfig, type GrafanaConfig } from "./config.js";
 import { SqliteDatabase } from "./database/sqlite-database.js";
 import { UserStore } from "./identity/user-store.js";
@@ -7,7 +7,10 @@ import { ServiceAccountStore } from "./identity/service-account-store.js";
 import { DataSourceStore } from "./datasources/store.js";
 import { ResourceStore } from "./resources/resource-store.js";
 
-export async function startGrafanaServer(config: GrafanaConfig = loadConfig()) {
+export async function startGrafanaServer(
+  config: GrafanaConfig = loadConfig(),
+  plugins: Pick<GrafanaAppOptions, "dataSourceQueryRegistry" | "dataSourcePluginRegistry"> = {},
+) {
   const database = new SqliteDatabase(config.database.path);
   let app: ReturnType<typeof createGrafanaApp> | undefined;
   try {
@@ -18,6 +21,7 @@ export async function startGrafanaServer(config: GrafanaConfig = loadConfig()) {
     const dataSources = new DataSourceStore(database, config.security.encryptionKey);
     await users.ensureInitialAdmin(config.security);
     app = createGrafanaApp({
+      ...plugins,
       config,
       database,
       userStore: users,

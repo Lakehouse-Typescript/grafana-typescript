@@ -1378,12 +1378,13 @@ function apiQueryResponseStatus(results: Array<{ refId: string; result: DataSour
 async function executeQueries(
   parsedQueries: PlannedDataSourceQuery[],
   store: DataSourceStore,
+  signal: AbortSignal,
 ): Promise<Array<{ refId: string; result: DataSourceQueryExecutionResult }>> {
   const output = new Array<{ refId: string; result: DataSourceQueryExecutionResult }>(parsedQueries.length);
   let nextIndex = 0;
   const workerCount = Math.min(parsedQueries.length, 8);
   const worker = async (): Promise<void> => {
-    while (true) {
+    while (!signal.aborted) {
       const index = nextIndex;
       nextIndex += 1;
       const item = parsedQueries[index];
@@ -1397,6 +1398,7 @@ async function executeQueries(
           dataSource: item.dataSource,
           query: item.query,
           secureJsonData,
+          signal,
         });
         if (!result || typeof result !== "object") {
           throw new TypeError("A query executor must return a query result");
@@ -1503,7 +1505,12 @@ async function handleDataSourceQueries(
     planned.push({ dataSource, executor, query });
   }
 
-  const completed = await executeQueries(planned, store);
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  reply.raw.once("close", cancel);
+  const completed = await executeQueries(planned, store, controller.signal)
+    .finally(() => reply.raw.off("close", cancel));
+  if (controller.signal.aborted) return reply;
   const results: Record<string, ReturnType<typeof queryResult>> = Object.create(null) as Record<string, ReturnType<typeof queryResult>>;
   const normalized: Array<{ refId: string; result: DataSourceQueryExecutionResult }> = [];
   for (const item of completed) {

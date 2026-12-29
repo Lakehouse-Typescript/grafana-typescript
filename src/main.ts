@@ -2,8 +2,6 @@
 import { createRequire } from "node:module";
 import { parseArgs } from "node:util";
 
-import { startGrafanaServer } from "./server.js";
-
 const invokedName = process.argv[1]?.split(/[\\/]/).pop();
 const cliName = invokedName === "grafana-ts" || invokedName === "grafana-typescript"
   ? invokedName
@@ -16,9 +14,13 @@ Starts the server. Configure it with GRAFANA_TYPESCRIPT_* environment variables,
 Options:
   -h, --help     Show this help
   -v, --version  Show the package version
+
+Example:
+  GRAFANA_TYPESCRIPT_HOST=127.0.0.1 GRAFANA_TYPESCRIPT_PORT=3001 ${cliName}
 `;
 
 async function run(): Promise<void> {
+  const { startGrafanaServer } = await import("./server.js");
   const app = await startGrafanaServer();
   let closing = false;
 

@@ -1472,3 +1472,17 @@ test("starts built-in alert evaluation when explicitly enabled on the app", asyn
   assert.equal(evaluated?.status?.state, "Firing");
   assert.equal(evaluated?.status?.health, "OK");
 });
+
+test("annotation frames such as linked trace exemplars do not create alert instances", async (context) => {
+  const { dataSources } = await stores(context);
+  const annotations = timeSeriesFrame("A", [{ host: "trace", value: 100 }]);
+  annotations.schema.meta = { dataTopic: "annotations", custom: { resultType: "exemplar" } };
+  const queryRegistry = new DataSourceQueryRegistry().register("mock-metrics", {
+    execute: () => ({ frames: [annotations] }),
+  });
+  const provider = new DataSourceAlertRuleEvaluationProvider({ dataSources, queryRegistry });
+  const rule = alertRule({
+    A: { datasourceUID: "metrics", relativeTimeRange: { from: "5m", to: "0" }, source: true, model: { expr: "up", refId: "A" } },
+  });
+  assert.deepEqual(await provider.evaluate(evaluationContext(rule)), { instances: [{ labels: {}, state: "NoData" }] });
+});

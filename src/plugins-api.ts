@@ -27,3 +27,8 @@ export {
   type DataSourceQueryExecutionResult,
   type DataSourceQueryExecutor,
 } from "./datasources/query.js";
+export {
+  createPrometheusQueryExecutor,
+  type PrometheusQueryOptions,
+  type PrometheusSource,
+} from "./datasources/prometheus.js";

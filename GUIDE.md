@@ -4,6 +4,7 @@
 
 - [Check server health](#check-server-health)
 - [Choose an entry point](#choose-an-entry-point)
+- [Query Prometheus and follow a trace](#query-prometheus-and-follow-a-trace)
 - [Size query responses](#size-query-responses)
 - [Resource cleanup](#resource-cleanup)
 - [Narrow caught errors](#narrow-caught-errors)
@@ -38,6 +39,65 @@ Import `DataSourcePluginRegistry`, `DataSourceQueryRegistry` and the `DataSource
 type from `grafana-typescript/plugins` to develop a data source.
 Import `SqliteDatabase`, `DataSourceStore` and the identity stores from
 `grafana-typescript/storage` for persistence. The code that opens the database owns its lifetime.
+
+## Query Prometheus and follow a trace
+
+Register a Prometheus executor when starting the server. Each binding identifies a trusted organization, data-source UID and base URL. For GreptimeDB, use a base URL such as `http://127.0.0.1:4000/v1/prometheus` and optionally specify a `database` in the binding.
+
+This example starts an in-memory Grafana server on loopback, registers the data source, then queries a running Prometheus server. Use an expression with exemplars in your data to see trace links.
+
+```js
+import {
+  createDefaultDataSourceQueryRegistry, createPrometheusQueryExecutor,
+  loadConfig, startGrafanaServer,
+} from "grafana-typescript";
+
+const source = { uid: "metrics", url: "http://127.0.0.1:9090" };
+const dataSourceQueryRegistry = createDefaultDataSourceQueryRegistry().register(
+  "prometheus",
+  createPrometheusQueryExecutor({
+    sources: [{
+      ...source, organizationId: 1,
+      traceUrl: "http://127.0.0.1:16686/trace/${__value.raw}",
+    }],
+  }),
+);
+const config = loadConfig({ GRAFANA_TYPESCRIPT_DATABASE_PATH: ":memory:" });
+config.server = { host: "127.0.0.1", port: 0 };
+const app = await startGrafanaServer(config, { dataSourceQueryRegistry });
+try {
+  const origin = "http://127.0.0.1:" + app.server.address().port;
+  async function post(path, body) {
+    const response = await fetch(origin + path, {
+      method: "POST", body: JSON.stringify(body),
+      headers: {
+        "content-type": "application/json",
+        authorization: "Basic " + Buffer.from("admin:admin").toString("base64"),
+      },
+    });
+    if (!response.ok) throw new Error(await response.text());
+    return response.json();
+  }
+  await post("/api/datasources", { ...source, name: "Metrics", type: "prometheus", access: "proxy" });
+  const result = await post("/api/ds/query", {
+    from: "now-5m", to: "now",
+    queries: [{
+      datasource: { uid: source.uid, type: "prometheus" },
+      refId: "A", expr: "http_requests_total", intervalMs: 15000, exemplar: true,
+    }],
+  });
+  console.dir(result.results.A.frames, { depth: null });
+} finally {
+  await app.close();
+}
+```
+
+The executor uses [Prometheus HTTP queries](https://prometheus.io/docs/prometheus/latest/querying/api/) and returns [Grafana data frames](https://grafana.com/developers/plugin-tools/key-concepts/data-frames).
+
+- A range query returns one frame per series with millisecond `Time`, numeric `Value` and metric labels. The step accounts for `intervalMs`, `maxDataPoints` and both inclusive bounds. Non-finite samples appear as gaps.
+- Set `instant: true` for vectors or scalars at the end of the panel range. Add `range: true` for both views.
+- Set `exemplar: true` to fetch annotations across the range. Each label becomes a field. The optional `traceUrl` supplies the link on `trace_id`. Set `range: false` for exemplars alone.
+- Only matching proxy sources can query the configured URLs. The executor uses fixed GET endpoints, honors cancellation and reports errors by query reference. Set `timeoutMs` and `maxResponseBytes` alongside `sources` to adjust the defaults of 30 seconds per query and 8 MiB per decoded response.
 
 ## Size query responses
 

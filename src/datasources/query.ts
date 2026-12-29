@@ -26,6 +26,10 @@ export interface DataFrame {
   schema: {
     refId: string;
     fields: DataFrameField[];
+    meta?: {
+      dataTopic?: string;
+      custom?: Record<string, unknown>;
+    };
   };
   data: {
     values: unknown[][];

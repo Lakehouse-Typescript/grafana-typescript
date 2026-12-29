@@ -184,6 +184,8 @@ function dataFramesToSeries(frames: DataFrame[]): EvaluationSeries[] {
     if (frame.data.values.some((column) => !Array.isArray(column) || column.length !== rowCount)) {
       throw new TypeError("A data-source query returned columns with different row counts");
     }
+    // Trace exemplars annotate samples and must not create additional alert instances.
+    if (frame.schema.meta?.dataTopic === "annotations") continue;
     const timeIndexes = frame.schema.fields.flatMap((field, index) => field.type === "time" ? [index] : []);
     const numericIndexes = frame.schema.fields.flatMap((field, index) => field.type === "number" ? [index] : []);
     const timeIndex = timeIndexes[0];
