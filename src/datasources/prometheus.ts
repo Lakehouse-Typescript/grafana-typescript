@@ -55,13 +55,16 @@ function bindSources(sources: readonly PrometheusSource[]): Map<string, Promethe
   return bindings;
 }
 
-function endpoints(model: DataSourceQuery["model"]): Endpoint[] {
+function endpoints({ model, queryType }: DataSourceQuery): Endpoint[] {
   for (const key of ["instant", "range", "exemplar"]) {
     if (model[key] !== undefined && typeof model[key] !== "boolean") throw new TypeError(`${key} must be a boolean`);
   }
   const paths: Endpoint[] = [];
-  if (model.range ?? !model.instant) paths.push("query_range");
-  if (model.instant) paths.push("query");
+  // Alert rules carry the query type outside the panel model. An explicit
+  // view takes precedence over that default, including range-only panels.
+  const instant = model.instant ?? (queryType === "instant" && !model.range);
+  if (model.range ?? !instant) paths.push("query_range");
+  if (instant) paths.push("query");
   if (model.exemplar) paths.push("query_exemplars");
   if (!paths.length) throw new TypeError("Select a range, instant or exemplar query");
   return paths;
@@ -108,7 +111,7 @@ export function createPrometheusQueryExecutor({
       if (typeof expr !== "string" || !expr.trim()) return failure("Provide a PromQL expression in expr", 400);
       let paths: Endpoint[];
       try {
-        paths = endpoints(query.model);
+        paths = endpoints(query);
       } catch (error) {
         return failure((error as Error).message, 400);
       }

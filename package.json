@@ -58,7 +58,9 @@
     "LICENSE"
   ],
   "scripts": {
-    "lint": "npm run lint:errors",
+    "lint": "node scripts/lint.mjs && npm run lint:errors",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "clean": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\"",
     "build": "tsc -p tsconfig.json",
@@ -83,6 +85,7 @@
     "@babel/parser": "^7.29.21",
     "@types/node": "^26.6.12",
     "centrifuge": "^5.0.0",
+    "oxlint": ">=1.95.0",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2"
   }

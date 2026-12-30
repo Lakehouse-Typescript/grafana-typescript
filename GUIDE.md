@@ -95,7 +95,7 @@ try {
 The executor uses [Prometheus HTTP queries](https://prometheus.io/docs/prometheus/latest/querying/api/) and returns [Grafana data frames](https://grafana.com/developers/plugin-tools/key-concepts/data-frames).
 
 - A range query returns one frame per series with millisecond `Time`, numeric `Value` and metric labels. The step accounts for `intervalMs`, `maxDataPoints` and both inclusive bounds. Non-finite samples appear as gaps.
-- Set `instant: true` for vectors or scalars at the end of the panel range. Add `range: true` for both views.
+- Set `queryType: "instant"` on a panel or an alert query to evaluate at the exact end time, even between range steps. You can also use `instant: true` in the model. Explicit model flags select the views, with `instant: true, range: true` requesting both.
 - Set `exemplar: true` to fetch annotations across the range. Each label becomes a field. The optional `traceUrl` supplies the link on `trace_id`. Set `range: false` for exemplars alone.
 - Only matching proxy sources can query the configured URLs. The executor uses fixed GET endpoints, honors cancellation and reports errors by query reference. Set `timeoutMs` and `maxResponseBytes` alongside `sources` to adjust the defaults of 30 seconds per query and 8 MiB per decoded response.
 

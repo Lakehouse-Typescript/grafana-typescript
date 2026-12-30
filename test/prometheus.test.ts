@@ -158,3 +158,35 @@ test("a client disconnect cancels a pending Prometheus response", { timeout: 8_0
   await assert.rejects(pending, { name: "AbortError" });
   await closed.promise;
 });
+
+test("an instant queryType evaluates at the panel end between steps and honors explicit views", async (t) => {
+  const url = await upstream(t, (req, res) => {
+    const { pathname, searchParams } = new URL(req.url!, "http://localhost");
+    if (pathname.endsWith("/query")) {
+      assert.equal(searchParams.get("time"), "2.001");
+      res.end(JSON.stringify({ status: "success", data: {
+        resultType: "vector", result: [{ metric: { revision: "candidate" }, value: [2.001, "1"] }],
+      } }));
+    } else if (pathname.endsWith("/query_range")) {
+      res.end(JSON.stringify({ status: "success", data: {
+        resultType: "matrix", result: [{ metric: { revision: "candidate" }, values: [[2, "0"]] }],
+      } }));
+    } else {
+      assert.equal(pathname, "/api/v1/query_exemplars");
+      res.end(JSON.stringify({ status: "success", data: [] }));
+    }
+  });
+  const post = await grafana(t, url);
+  const query = { expr: "fare_reject", datasource, queryType: "instant", intervalMs: 1_000 };
+  const { results } = await (await post("/api/ds/query", { from: 0, to: 2001, queries: [
+    { ...query, refId: "end", exemplar: true },
+    { ...query, refId: "range", instant: false, range: true },
+    { ...query, refId: "both", instant: true, range: true },
+    { ...query, refId: "endOnly", range: false },
+  ] })).json();
+  assert.deepEqual(results.end.frames[0].data.values, [[2001], [1]]);
+  assert.deepEqual(results.range.frames[0].data.values, [[2000], [0]]);
+  assert.equal(results.range.frames.length, 1);
+  assert.equal(results.both.frames.length, 2);
+  assert.deepEqual(results.endOnly.frames[0].data.values, [[2001], [1]]);
+});
