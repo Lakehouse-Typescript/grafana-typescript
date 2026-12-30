@@ -46,19 +46,108 @@ function valueField(metric: Record<string, string>): DataFrameField {
   return { name: "Value", type: "number", typeInfo: { frame: "float64", nullable: true }, labels: metric };
 }
 
+function histogramFrame(
+  points: unknown[], metric: Record<string, string>, refId: string, resultType: string, interval?: number,
+): DataFrame {
+  const times: number[] = [];
+  const lower: Array<number | null> = [];
+  const upper: Array<number | null> = [];
+  const counts: Array<number | null> = [];
+  const layouts: number[] = [];
+  const entities: NonNullable<DataFrame["data"]["entities"]> = [null, null, null, null, null];
+
+  // Grafana's JSON format restores non-finite numbers by column and row.
+  // This keeps unbounded cells distinct from gaps after JSON serialization.
+  function numberAt(value: unknown, column: number): number | null {
+    const parsed = sample(value);
+    if (parsed !== null) { return parsed; }
+    let key: "Inf" | "NegInf" | "NaN" = "NaN";
+    if (value === "+Inf") { key = "Inf"; }
+    if (value === "-Inf") { key = "NegInf"; }
+    if (key === "NaN" && column !== 3) { throw new PrometheusResponseError("Invalid Prometheus histogram bound"); }
+    const lookup = entities[column] ??= {};
+    (lookup[key] ??= []).push(times.length);
+    return null;
+  }
+
+  for (const pair of points) {
+    if (!Array.isArray(pair) || pair.length !== 2 || !record(pair[1])) {
+      throw new PrometheusResponseError("Invalid Prometheus histogram sample");
+    }
+    const time = timestamp(pair[0]);
+    const { count, sum, buckets = [] } = pair[1];
+    sample(count);
+    sample(sum);
+    if (!Array.isArray(buckets)) { throw new PrometheusResponseError("Invalid Prometheus histogram buckets"); }
+    for (const bucket of buckets) {
+      if (!Array.isArray(bucket) || bucket.length !== 4 || !Number.isInteger(bucket[0]) || bucket[0] < 0 || bucket[0] > 3) {
+        throw new PrometheusResponseError("Invalid Prometheus histogram bucket");
+      }
+      const min = numberAt(bucket[1], 1);
+      const max = numberAt(bucket[2], 2);
+      if (bucket[1] === "+Inf" || bucket[2] === "-Inf" || (min !== null && max !== null && min > max)) {
+        throw new PrometheusResponseError("Invalid Prometheus histogram bounds");
+      }
+      lower.push(min);
+      upper.push(max);
+      counts.push(numberAt(bucket[3], 3));
+      layouts.push(bucket[0]);
+      times.push(time);
+    }
+  }
+  return {
+    schema: {
+      refId,
+      meta: { type: "heatmap-cells", custom: { resultType } },
+      fields: [
+        { ...timeField(interval), name: "xMax", labels: metric },
+        ...["yMin", "yMax", "count", "yLayout"].map((name) => ({
+          name, type: "number", typeInfo: { frame: name === "yLayout" ? "int8" : "float64" }, labels: metric,
+        })),
+      ],
+    },
+    data: {
+      values: [times, lower, upper, counts, layouts],
+      ...(entities.some(Boolean) ? { entities } : {}),
+    },
+  };
+}
+
+function seriesPoints(item: Record<string, unknown>, matrix: boolean): { points: unknown[]; histograms: unknown[] } {
+  if (matrix) {
+    const { values = [], histograms = [] } = item;
+    if (item.value !== undefined || item.histogram !== undefined || !Array.isArray(values) || !Array.isArray(histograms)) {
+      throw new PrometheusResponseError("Invalid Prometheus matrix samples");
+    }
+    if (item.values === undefined && !histograms.length) {
+      throw new PrometheusResponseError("Expected Prometheus values or histogram samples");
+    }
+    return { points: values, histograms };
+  }
+  if (item.values !== undefined || item.histograms !== undefined || (item.value !== undefined && item.histogram !== undefined)) {
+    throw new PrometheusResponseError("Invalid Prometheus vector sample");
+  }
+  if (item.histogram !== undefined) { return { points: [], histograms: [item.histogram] }; }
+  return { points: [item.value], histograms: [] };
+}
+
 export function metricFrames(data: unknown, refId: string, interval?: number): DataFrame[] {
   if (!record(data)) throw new PrometheusResponseError("Invalid Prometheus result");
   const { result, resultType } = data;
   if (!Array.isArray(result) || (resultType !== "matrix" && resultType !== "vector" && resultType !== "scalar")) {
-    throw new PrometheusResponseError("Expected numeric Prometheus series or a scalar");
+    throw new PrometheusResponseError("Expected Prometheus series or a scalar");
   }
   const series = resultType === "scalar" ? [{ metric: {}, value: result }] : result;
-  return series.map((item: unknown) => {
-    if (!record(item) || item.histograms !== undefined || item.histogram !== undefined) {
-      throw new PrometheusResponseError("Use a numeric PromQL expression for histogram results");
+  const frames: DataFrame[] = [];
+  for (const item of series) {
+    if (!record(item)) { throw new PrometheusResponseError("Invalid Prometheus series"); }
+    const metric = labels(item.metric);
+    const { points, histograms } = seriesPoints(item, resultType === "matrix");
+    if (histograms.length) {
+      frames.push(histogramFrame(histograms, metric, refId, resultType, interval));
+      // A range can span a switch between float and histogram samples.
+      if (!points.length) { continue; }
     }
-    const points = resultType === "matrix" ? item.values : [item.value];
-    if (!Array.isArray(points)) throw new PrometheusResponseError("Invalid Prometheus samples");
     const times: number[] = [];
     const values: Array<number | null> = [];
     for (const pair of points) {
@@ -66,15 +155,16 @@ export function metricFrames(data: unknown, refId: string, interval?: number): D
       times.push(timestamp(pair[0]));
       values.push(sample(pair[1]));
     }
-    return {
+    frames.push({
       schema: {
         refId,
         meta: { custom: { resultType } },
-        fields: [timeField(interval), valueField(labels(item.metric))],
+        fields: [timeField(interval), valueField(metric)],
       },
       data: { values: [times, values] },
-    };
-  });
+    });
+  }
+  return frames;
 }
 
 export function exemplarFrames(data: unknown, refId: string, traceUrl?: string): DataFrame[] {

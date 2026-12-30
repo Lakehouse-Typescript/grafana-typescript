@@ -190,3 +190,78 @@ test("an instant queryType evaluates at the panel end between steps and honors e
   assert.equal(results.both.frames.length, 2);
   assert.deepEqual(results.endOnly.frames[0].data.values, [[2001], [1]]);
 });
+
+test("native histograms keep sparse heatmap cells, mixed floats and trace annotations", async (t) => {
+  const metric = { __name__: "order_duration_seconds", job: "store", route: "/order" };
+  const sample = [2.125, { count: "7", sum: "1.5", buckets: [
+    [1, "-Inf", "-1", "2"], [2, "-1", "0", "1"], [3, "0", "0", "1"], [0, "0", "+Inf", "3"],
+  ] }];
+  const url = await upstream(t, (req, res) => {
+    const path = new URL(req.url!, "http://localhost").pathname;
+    const data = {
+      "/api/v1/query_range": { resultType: "matrix", result: [{
+        metric, values: [[1, "5"]], histograms: [
+          sample,
+          [3.125, { count: "0", sum: "0" }],
+          [4.125, { count: "0.5", sum: "2.5", buckets: [[0, "4", "6", "0.5"]] }],
+        ],
+      }] },
+      "/api/v1/query": { resultType: "vector", result: [{ metric, histogram: sample }] },
+      "/api/v1/query_exemplars": [{
+        seriesLabels: metric, exemplars: [{ labels: { trace_id: "abcd" }, timestamp: 2.1, value: "0" }],
+      }],
+    }[path];
+    res.end(JSON.stringify({ status: "success", data }));
+  });
+  const post = await grafana(t, url);
+  const response = await post("/api/ds/query", {
+    from: 1000, to: 4125, queries: [{
+      datasource, refId: "H", expr: metric.__name__, range: true, instant: true, exemplar: true, intervalMs: 1000,
+    }],
+  });
+  const { results } = await response.json();
+  assert.equal(results.H.error, undefined);
+  assert.equal(results.H.frames.length, 4);
+  const [range, floats, instant, exemplars] = results.H.frames;
+  for (const frame of [range, instant]) {
+    assert.equal(frame.schema.refId, "H");
+    assert.equal(frame.schema.meta.type, "heatmap-cells");
+    assert.deepEqual(frame.schema.fields.map((field: { name: string }) => field.name), ["xMax", "yMin", "yMax", "count", "yLayout"]);
+    for (const field of frame.schema.fields) { assert.deepEqual(field.labels, metric); }
+    assert.deepEqual(frame.data.entities, [null, { NegInf: [0] }, { Inf: [3] }, null, null]);
+  }
+  assert.equal(range.schema.fields[0].config.interval, 1000);
+  assert.deepEqual(range.data.values, [
+    [2125, 2125, 2125, 2125, 4125], [null, -1, 0, 0, 4], [-1, 0, 0, null, 6], [2, 1, 1, 3, 0.5], [1, 2, 3, 0, 0],
+  ]);
+  assert.equal(instant.schema.fields[0].config, undefined);
+  assert.deepEqual(instant.data.values, range.data.values.map((column: unknown[]) => column.slice(0, 4)));
+  assert.deepEqual(floats.data.values, [[1000], [5]]);
+  assert.deepEqual(floats.schema.fields[1].labels, metric);
+  assert.equal(exemplars.schema.meta.dataTopic, "annotations");
+  assert.deepEqual(exemplars.data.values, [[2100], [0], ["abcd"]]);
+  assert.equal(exemplars.schema.fields[2].config.links[0].url, traceUrl);
+});
+
+test("malformed histogram cells fail only their query reference", async (t) => {
+  const buckets = [
+    [4, "0", "1", "1"], [0, "0", "1"], [0, "NaN", "1", "1"], [0, "1", "-1", "1"], [0, "0", "1", {}],
+    [3, "-2", "2", "NaN"],
+  ];
+  const url = await upstream(t, (req, res) => {
+    const index = Number(new URL(req.url!, "http://localhost").searchParams.get("query"));
+    const histogram = [2, { count: "1", sum: "NaN", buckets: [buckets[index]] }];
+    res.end(JSON.stringify({ status: "success", data: { resultType: "vector", result: [{ metric: {}, histogram }] } }));
+  });
+  const post = await grafana(t, url);
+  const queries = buckets.map((_, i) => ({ datasource, refId: String(i), expr: String(i), instant: true }));
+  const { results } = await (await post("/api/ds/query", { from: 0, to: 2000, queries })).json();
+  for (const { refId } of queries.slice(0, -1)) {
+    assert.equal(results[refId].status, 502);
+    assert.equal(results[refId].errorSource, "downstream");
+    assert.deepEqual(results[refId].frames, []);
+  }
+  const frame = results[5].frames[0];
+  assert.deepEqual(frame.data.values, [[2000], [-2], [2], [null], [3]]);
+  assert.deepEqual(frame.data.entities, [null, null, null, { NaN: [0] }, null]);
+});

@@ -27,12 +27,14 @@ export interface DataFrame {
     refId: string;
     fields: DataFrameField[];
     meta?: {
+      type?: string;
       dataTopic?: string;
       custom?: Record<string, unknown>;
     };
   };
   data: {
     values: unknown[][];
+    entities?: Array<{ Inf?: number[]; NegInf?: number[]; NaN?: number[] } | null>;
   };
 }
 
