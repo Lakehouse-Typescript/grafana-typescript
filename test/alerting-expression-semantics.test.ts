@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 
 import { SqliteDatabase } from "../src/database/sqlite-database.js";
+import { exemplarFrames, metricFrames } from "../src/datasources/prometheus-frames.js";
 import { DataSourceQueryRegistry, type DataFrame } from "../src/datasources/query.js";
 import { DataSourceStore } from "../src/datasources/store.js";
 import { UserStore } from "../src/identity/user-store.js";
@@ -77,6 +78,74 @@ async function evaluator(context: TestContext) {
 
 const threshold = (expression: string, type: string, params: number[], unloadEvaluator?: { type: string; params: number[] }) =>
   ({ type: "threshold", expression, conditions: [{ evaluator: { type, params }, ...(unloadEvaluator ? { unloadEvaluator } : {}) }] });
+
+function prometheusFrames() {
+  const metric = { job: "checkout" };
+  const [heatmap, samples] = metricFrames({
+    resultType: "matrix",
+    result: [{
+      metric, values: [[1999, "0"]],
+      histograms: [[2000, { count: "12", sum: "30", buckets: [[0, "0", "50", "12"]] }]],
+    }],
+  }, "A");
+  const [exemplar] = exemplarFrames([{
+    seriesLabels: metric, exemplars: [{ labels: { trace_id: "abc" }, timestamp: 1999, value: "1000" }],
+  }], "A");
+  assert.ok(heatmap && samples && exemplar);
+  return { heatmap, samples, exemplar };
+}
+
+test("thresholds use float samples even when the same series has native histograms", async (context) => {
+  const evaluate = await evaluator(context);
+  const { heatmap, samples, exemplar } = prometheusFrames();
+  const expressions = { B: threshold("A", "gt", [5]) };
+  assert.deepEqual(await evaluate({ A: [heatmap, samples, exemplar] }, expressions), [
+    { labels: { job: "checkout" }, state: "Normal", values: { A: 0, B: 0 } },
+  ]);
+  assert.deepEqual(await evaluate({ A: [heatmap] }, expressions), [{ labels: {}, state: "NoData" }]);
+});
+
+test("SQL alerts exclude exemplar values and heatmap cells from aggregates", async (context) => {
+  const evaluate = await evaluator(context);
+  const { heatmap, samples, exemplar } = prometheusFrames();
+  const expressions = { B: { type: "sql", expression: "SELECT MAX(__value__) AS value FROM A" } };
+  assert.deepEqual(await evaluate({ A: [heatmap, samples, exemplar] }, expressions), [
+    { labels: {}, state: "Normal", values: { B: 0 } },
+  ]);
+  assert.deepEqual(await evaluate({ A: [heatmap, exemplar] }, expressions), [{ labels: {}, state: "NoData" }]);
+});
+
+test("timestamped rows group by effective labels in first-seen order", async (context) => {
+  const evaluate = await evaluator(context);
+  const frame: DataFrame = {
+    schema: {
+      refId: "A",
+      fields: [
+        { name: "time", type: "time" },
+        { name: "host", type: "string" },
+        { name: "region", type: "string" },
+        { name: "host", type: "string" },
+        { name: "job", type: "string" },
+        { name: "requests", type: "number", labels: { job: "api" } },
+      ],
+    },
+    data: { values: [
+      [1, 2, 3, 4, 5, "invalid"],
+      ["old", "a|b", "a", "", null, "a"],
+      ["b|c", "c", "b|c", "east", "east", "b|c"],
+      ["a", null, null, null, null, null],
+      ["x", "x", "y", "x", "x", "y"],
+      [1, 2, 3, 4, 5, 6],
+    ] },
+  };
+  const instances = await evaluate({ A: [frame] }, { B: { type: "reduce", expression: "A", reducer: "sum" } });
+  assert.deepEqual(instances.map(({ labels, values }) => ({ labels, values })), [
+    { labels: { host: "a", region: "b|c", job: "api" }, values: { A: 3, B: 4 } },
+    { labels: { host: "a|b", region: "c", job: "api" }, values: { A: 2, B: 2 } },
+    { labels: { host: "", region: "east", job: "api" }, values: { A: 4, B: 4 } },
+    { labels: { region: "east", job: "api" }, values: { A: 5, B: 5 } },
+  ]);
+});
 
 test("a single unlabelled series joins with labelled series in math expressions", async (context) => {
   const evaluate = await evaluator(context);

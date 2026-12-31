@@ -164,6 +164,68 @@ function timeValue(value: unknown): number | undefined {
   return undefined;
 }
 
+function isAlertInput(frame: DataFrame): boolean {
+  if (!frame?.schema || !Array.isArray(frame.schema.fields) || !frame.data || !Array.isArray(frame.data.values)) {
+    throw new TypeError("A data-source query returned an invalid data frame");
+  }
+  if (frame.data.values.length !== frame.schema.fields.length) {
+    throw new TypeError("A data-source query returned mismatched data frame fields and values");
+  }
+  const rowCount = frame.data.values[0]?.length ?? 0;
+  if (frame.data.values.some((column) => !Array.isArray(column) || column.length !== rowCount)) {
+    throw new TypeError("A data-source query returned columns with different row counts");
+  }
+  // Neither exemplar values nor heatmap bucket coordinates are metric samples.
+  return frame.schema.meta?.dataTopic !== "annotations" && frame.schema.meta?.type !== "heatmap-cells";
+}
+
+function groupTimeSeries(
+  frame: DataFrame, timeIndex: number, valueIndex: number, dimensionIndexes: number[],
+): Iterable<EvaluationSeries> {
+  const times = frame.data.values[timeIndex]!;
+  const values = frame.data.values[valueIndex]!;
+  const fieldLabels = normalizedLabels(frame.schema.fields[valueIndex]!.labels);
+  // Field labels override row dimensions. Repeated names share a slot so the last non-null value wins.
+  const slots = new Map<string, number>();
+  const dimensions: { slot: number; column: unknown[] }[] = [];
+  for (const index of dimensionIndexes) {
+    const name = frame.schema.fields[index]!.name;
+    if (Object.hasOwn(fieldLabels, name)) {
+      continue;
+    }
+    const slot = slots.get(name) ?? slots.size;
+    slots.set(name, slot);
+    dimensions.push({ slot, column: frame.data.values[index]! });
+  }
+
+  // Only materialize and sort labels once per series. The column order is fixed within this field.
+  const parts = new Array<string | null>(slots.size);
+  const groups = new Map<string | null, EvaluationSeries>();
+  for (let row = 0; row < times.length; row += 1) {
+    const time = timeValue(times[row]);
+    if (time === undefined) {
+      continue;
+    }
+    parts.fill(null);
+    for (const { slot, column } of dimensions) {
+      const value = column[row];
+      if (value !== null && value !== undefined) {
+        parts[slot] = String(value);
+      }
+    }
+    const key = parts.length === 1 ? parts[0] ?? null : JSON.stringify(parts);
+    let series = groups.get(key);
+    if (!series) {
+      const labels = Object.fromEntries([...slots].map(([name, slot]) => [name, parts[slot]]));
+      series = { labels: normalizedLabels({ ...labels, ...fieldLabels }), times: [], values: [] };
+      groups.set(key, series);
+    }
+    series.times?.push(time);
+    series.values.push(numericValue(values[row]));
+  }
+  return groups.values();
+}
+
 function dataFramesToSeries(frames: DataFrame[]): EvaluationSeries[] {
   const output: EvaluationSeries[] = [];
   const unlabelled: Array<{ series: EvaluationSeries; name: string }> = [];
@@ -174,18 +236,7 @@ function dataFramesToSeries(frames: DataFrame[]): EvaluationSeries[] {
     output.push(series);
   };
   for (const frame of frames) {
-    if (!frame?.schema || !Array.isArray(frame.schema.fields) || !frame.data || !Array.isArray(frame.data.values)) {
-      throw new TypeError("A data-source query returned an invalid data frame");
-    }
-    if (frame.data.values.length !== frame.schema.fields.length) {
-      throw new TypeError("A data-source query returned mismatched data frame fields and values");
-    }
     const rowCount = frame.data.values[0]?.length ?? 0;
-    if (frame.data.values.some((column) => !Array.isArray(column) || column.length !== rowCount)) {
-      throw new TypeError("A data-source query returned columns with different row counts");
-    }
-    // Trace exemplars annotate samples and must not create additional alert instances.
-    if (frame.schema.meta?.dataTopic === "annotations") continue;
     const timeIndexes = frame.schema.fields.flatMap((field, index) => field.type === "time" ? [index] : []);
     const numericIndexes = frame.schema.fields.flatMap((field, index) => field.type === "number" ? [index] : []);
     const timeIndex = timeIndexes[0];
@@ -199,35 +250,14 @@ function dataFramesToSeries(frames: DataFrame[]): EvaluationSeries[] {
         continue;
       }
       if (timeIndex !== undefined) {
-        const timeColumn = frame.data.values[timeIndex];
-        if (!timeColumn) {
-          continue;
-        }
         if (dimensionIndexes.length > 0) {
-          const grouped = new Map<string, EvaluationSeries>();
-          for (let row = 0; row < rowCount; row += 1) {
-            const time = timeValue(timeColumn[row]);
-            if (time === undefined) {
-              continue;
-            }
-            const dimensionLabels = Object.fromEntries(dimensionIndexes.flatMap((index) => {
-              const field = frame.schema.fields[index];
-              const value = frame.data.values[index]?.[row];
-              return field && value !== null && value !== undefined ? [[field.name, String(value)]] : [];
-            }));
-            const labels = normalizedLabels({ ...dimensionLabels, ...normalizedLabels(valueField.labels) });
-            const key = labelsKey(labels);
-            let series = grouped.get(key);
-            if (!series) {
-              series = { labels, times: [], values: [] };
-              grouped.set(key, series);
-            }
-            series.times?.push(time);
-            series.values.push(numericValue(valueColumn[row]));
-          }
-          for (const series of grouped.values()) {
+          for (const series of groupTimeSeries(frame, timeIndex, valueIndex, dimensionIndexes)) {
             addFieldSeries(valueField, series);
           }
+          continue;
+        }
+        const timeColumn = frame.data.values[timeIndex];
+        if (!timeColumn) {
           continue;
         }
         const times: number[] = [];
@@ -244,13 +274,14 @@ function dataFramesToSeries(frames: DataFrame[]): EvaluationSeries[] {
         continue;
       }
       if (dimensionIndexes.length > 0) {
+        const fieldLabels = normalizedLabels(valueField.labels);
         for (let row = 0; row < rowCount; row += 1) {
           const labels = normalizedLabels(Object.fromEntries(dimensionIndexes.flatMap((index) => {
             const field = frame.schema.fields[index];
             const value = frame.data.values[index]?.[row];
             return field && value !== null && value !== undefined ? [[field.name, String(value)]] : [];
           })));
-          const mergedLabels = { ...labels, ...normalizedLabels(valueField.labels) };
+          const mergedLabels = { ...labels, ...fieldLabels };
           output.push({ labels: mergedLabels, values: [numericValue(valueColumn[row])] });
         }
         continue;
@@ -1449,7 +1480,8 @@ export class DataSourceAlertRuleEvaluationProvider implements AlertRuleEvaluatio
       if (result.error) {
         throw new Error(result.error);
       }
-      return { series: dataFramesToSeries(result.frames), frames: result.frames };
+      const frames = result.frames.filter(isAlertInput);
+      return { series: dataFramesToSeries(frames), frames };
     } catch (error) {
       if (context.signal.aborted) {
         context.signal.throwIfAborted();
