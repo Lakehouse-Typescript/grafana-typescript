@@ -1,3 +1,4 @@
+import { listenMetrics } from "./metrics.js";
 import { createGrafanaApp, type GrafanaAppOptions } from "./app.js";
 import { loadConfig, type GrafanaConfig } from "./config.js";
 import { SqliteDatabase } from "./database/sqlite-database.js";
@@ -31,8 +32,9 @@ export async function startGrafanaServer(
       dataSourceStore: dataSources,
       logger: { level: "error", stream: process.stderr },
     });
+    const metricsPort = config.server.metricsPort === undefined ? undefined : await listenMetrics(app, config.server.metricsPort);
     await app.listen({ host: config.server.host, port: config.server.port });
-    return app;
+    return Object.assign(app, { metricsPort });
   } catch (error) {
     try {
       await app?.close();

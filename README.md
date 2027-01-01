@@ -42,3 +42,12 @@ npm --prefix "$app" install "$app"/*.tgz
 ## Guides
 
 [Dashboard resources](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/RESOURCES.md#resource-apis) · [Alerting](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/RESOURCES.md#alerting-resources) · [Grafana Live](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/RESOURCES.md#grafana-live) · [Configuration](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/GUIDE.md#configuration) · [Development](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/GUIDE.md#development)
+
+## Prometheus metrics
+
+Set `GRAFANA_TYPESCRIPT_METRICS_PORT=9405` to serve `/metrics` on loopback.
+Embedded applications can set `server.metricsPort: 0` and read `app.metricsPort`
+after startup. Divide the rate of `grafana_http_request_duration_seconds_sum`
+by the rate of `grafana_http_request_duration_seconds_count` for mean latency.
+`grafana_datasource_request_failures_total` counts HTTP errors on datasource and
+query routes.

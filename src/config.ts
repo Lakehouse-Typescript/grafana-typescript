@@ -4,6 +4,7 @@ export interface GrafanaConfig {
   server: {
     host: string;
     port: number;
+    metricsPort?: number;
   };
   rootUrl?: string;
   database: {
@@ -404,6 +405,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GrafanaConfig 
     server: {
       host: env.GRAFANA_TYPESCRIPT_HOST || "0.0.0.0",
       port: parsePort(env.GRAFANA_TYPESCRIPT_PORT),
+      ...(env.GRAFANA_TYPESCRIPT_METRICS_PORT ? { metricsPort: parsePort(env.GRAFANA_TYPESCRIPT_METRICS_PORT) } : {}),
     },
     ...(rootUrl ? { rootUrl } : {}),
     database: {

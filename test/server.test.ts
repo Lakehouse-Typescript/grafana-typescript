@@ -227,3 +227,18 @@ test("describes itself on the command line without starting a server", async () 
   assert.equal(unknown.code, 1);
   assert.match(unknown.stderr, /--prot/);
 });
+
+test("reports request latency and datasource failures on an optional local port", async () => {
+  const { loadConfig } = await import("../src/config.js");
+  const config = loadConfig({ GRAFANA_TYPESCRIPT_DATABASE_PATH: ":memory:", GRAFANA_TYPESCRIPT_METRICS_PORT: "0" });
+  const app = await startGrafanaServer({ ...config, server: { ...config.server, host: "127.0.0.1", port: 0 } });
+  try {
+    await app.inject({ method: "GET", url: "/api/health" });
+    await app.inject({ method: "POST", url: "/api/ds/query", payload: {} });
+    const text = await (await fetch("http://127.0.0.1:" + app.metricsPort + "/metrics")).text();
+    assert.match(text, /grafana_http_request_duration_seconds_count 2\n/);
+    assert.match(text, /grafana_datasource_request_failures_total 1\n/);
+  } finally {
+    await app.close();
+  }
+});
