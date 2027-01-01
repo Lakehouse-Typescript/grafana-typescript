@@ -1,6 +1,6 @@
 # Grafana resource APIs and live streams
 
-[Project overview and quick start](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md) · [Guide](GUIDE.md)
 
 - [Resource APIs](#resource-apis)
 - [Alerting resources](#alerting-resources)

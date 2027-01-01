@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 import type { HealthDatabase } from "./database.js";
@@ -13,6 +13,9 @@ export class SqliteDatabase implements HealthDatabase {
   constructor(path: string) {
     if (path !== ":memory:") {
       mkdirSync(dirname(resolve(path)), { recursive: true });
+      if (statSync(path, { throwIfNoEntry: false })?.size === 0) {
+        throw new Error(`SQLite database "${path}" is empty. Restore a backup or choose a new path.`);
+      }
     }
 
     this.connection = new Database(path, { timeout: 5_000 });

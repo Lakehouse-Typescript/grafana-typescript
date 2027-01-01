@@ -1,6 +1,6 @@
 # Grafana server configuration and development
 
-[Project overview and quick start](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
 
 - [Check server health](#check-server-health)
 - [Choose an entry point](#choose-an-entry-point)
@@ -124,10 +124,14 @@ the database closes.
 
 Import `isResourceStoreError` from `grafana-typescript` or
 `grafana-typescript/errors`. `isResourceStoreError(error, 409)` narrows
-`error.statusCode` to `409`. Pass several values to match any of them, or just
-`error` to match the class.
+`error.statusCode` to `409`. Pass `error` alone to match the class. Pass several values to match any one of them.
 
 ## Configuration
+
+For a fresh SQLite database, choose a new file path. Startup creates the file
+and accepts an initialized database with empty tables. If an existing file
+has zero bytes, startup preserves it for inspection. Restore a verified backup
+to resume service with your previous data.
 
 On/off settings accept `true`, `1`, `t`, `yes`, `y`, and `on`, or `false`, `0`, `f`, `no`, `n`, and `off`, in any letter case. Choose one of these values for startup to succeed.
 

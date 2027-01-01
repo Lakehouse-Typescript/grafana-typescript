@@ -6,7 +6,7 @@ Node.js 22.14+ · [`grafana-typescript` on npm](https://www.npmjs.com/package/gr
 
 ## Quick start
 
-Choose an administrator password by setting `GRAFANA_TYPESCRIPT_ADMIN_PASSWORD` before the first start. These commands install the server and bind it to `127.0.0.1`.
+Start a local dashboard server and verify its SQLite connection. Choose an administrator password by setting `GRAFANA_TYPESCRIPT_ADMIN_PASSWORD` before the first start. These commands install the server and bind it to `127.0.0.1`.
 
 ```sh
 npm install grafana-typescript
@@ -23,13 +23,24 @@ When the database is ready, the health endpoint returns `"database":"ok"` in the
 
 ## Command line
 
-Use `npx grafana --help` for options and `npx grafana --version` to check the installed version.
+Run `npx grafana --help` to see available options. Run `npx grafana --version` to check the installed version.
 
 Use `GRAFANA_TYPESCRIPT_PORT` to choose another dashboard port. The [traced search example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/traced-search.md) connects a dashboard to measurements from a vector query.
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `grafana` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `grafana`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `grafana` from that project.
 
 ```sh
 npm install

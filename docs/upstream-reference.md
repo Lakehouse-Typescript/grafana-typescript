@@ -1,5 +1,9 @@
 # Grafana Source Reference
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Behavior references](#behavior-references) · [Compatibility approach](#compatibility-approach) · [Identity API references](#identity-api-references) · [Resource API references](#resource-api-references)
+
 The implementation follows Grafana `13.4.0-pre` at commit `245bff35ca89776c537c1ed55b659210c4298789`.
 
 ## Behavior references
