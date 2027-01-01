@@ -37,15 +37,18 @@
     },
     "./plugins": {
       "types": "./dist/plugins-api.d.ts",
-      "import": "./dist/plugins-api.js"
+      "import": "./dist/plugins-api.js",
+      "module-sync": "./dist/plugins-api.js"
     },
     "./storage": {
       "types": "./dist/storage-api.d.ts",
-      "import": "./dist/storage-api.js"
+      "import": "./dist/storage-api.js",
+      "module-sync": "./dist/storage-api.js"
     },
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "module-sync": "./dist/index.js"
     },
     "./package.json": "./package.json"
   },
