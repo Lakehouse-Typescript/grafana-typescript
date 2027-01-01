@@ -2,7 +2,7 @@
 
 Run a Grafana-compatible API server in Node.js to create dashboards, manage alerts and stream live data. SQLite keeps your dashboards and settings between restarts.
 
-Node.js 22.14+ · [`grafana-typescript` on npm](https://www.npmjs.com/package/grafana-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.14+ · [`grafana-typescript` on npm](https://www.npmjs.com/package/grafana-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/grafana-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -26,6 +26,18 @@ When the database is ready, the health endpoint returns `"database":"ok"` in the
 Use `npx grafana --help` for options and `npx grafana --version` to check the installed version.
 
 Use `GRAFANA_TYPESCRIPT_PORT` to choose another dashboard port. The [traced search example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/traced-search.md) connects a dashboard to measurements from a vector query.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `grafana` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/grafana" --version
+```
 
 ## Guides
 

@@ -4,6 +4,7 @@ export {
   DEFAULT_LIVE_MAX_CONNECTIONS,
   loadConfig,
   type GrafanaConfig,
+  type LokiAlertHistoryConfig,
 } from "./config.js";
 export * from "./storage-api.js";
 
@@ -311,3 +312,6 @@ export type { SecureValueReference } from "./resources/resource-store.js";
 export { startGrafanaServer } from "./server.js";
 export { LocalProvisioningActionProvider } from "./resources/local-provisioning.js";
 export { isResourceStoreError } from "./error-definitions.js";
+export type { SignupEmailProvider } from "./identity/signup-verification.js";
+export type { PasswordResetEmailProvider } from "./identity/password-reset.js";
+export type { OrganizationInviteEmailProvider } from "./identity/organization-invites.js";
