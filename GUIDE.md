@@ -135,7 +135,7 @@ On/off settings accept `true`, `1`, `t`, `yes`, `y`, and `on`, or `false`, `0`, 
 | --- | --- |
 | `GRAFANA_TYPESCRIPT_HOST` | Server host, default `0.0.0.0` |
 | `GRAFANA_TYPESCRIPT_PORT` | Server port, default `3000` |
-| `GRAFANA_TYPESCRIPT_ROOT_URL` | Public HTTP or HTTPS root URL, including any subpath. It is used in short URL redirects, links in emails, and the Live origin check. Without it, email links use `http://localhost:{port}/` |
+| `GRAFANA_TYPESCRIPT_ROOT_URL` | Public HTTP or HTTPS root URL, including any subpath. It is used in short URL redirects, links in emails, and the Live origin check. By default, email links use `http://localhost:{port}/` |
 | `GRAFANA_TYPESCRIPT_DATABASE_PATH` | SQLite path, default `./data/grafana.db` |
 | `GRAFANA_TYPESCRIPT_ADMIN_USER` | Initial administrator login, default `admin` |
 | `GRAFANA_TYPESCRIPT_ADMIN_PASSWORD` | Initial administrator password, default `admin` |
