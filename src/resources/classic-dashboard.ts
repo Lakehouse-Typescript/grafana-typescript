@@ -432,14 +432,17 @@ function queryOptions(panel: JsonRecord): JsonRecord {
   return result;
 }
 
-function nextQueryRefId(existing: Set<string>): string {
+function queryRefIdAllocator(existing: Set<string>): () => string {
   const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
   const refIdForIndex = (index: number): string => index < letters.length
     ? letters.charAt(index)
     : `${refIdForIndex(Math.floor(index / letters.length) - 1)}${letters.charAt(index % letters.length)}`;
   let index = 0;
-  while (existing.has(refIdForIndex(index))) index += 1;
-  return refIdForIndex(index);
+  return () => {
+    let candidate = refIdForIndex(index++);
+    while (existing.has(candidate)) candidate = refIdForIndex(index++);
+    return candidate;
+  };
 }
 
 function panelRepeatOptions(
@@ -485,10 +488,10 @@ function panelQueries(
         : undefined;
   const targets = asArray(panel.targets).map(asRecord).filter((target): target is JsonRecord => target !== undefined);
   const refIds = new Set(targets.map((target) => stringValue(target.refId)).filter((refId) => refId.length > 0));
+  const nextQueryRefId = queryRefIdAllocator(refIds);
   const panelReference = datasourceParts(fallbackDatasource, dataSources, "");
   return targets.map((target) => {
-    const refId = stringValue(target.refId) || nextQueryRefId(refIds);
-    refIds.add(refId);
+    const refId = stringValue(target.refId) || nextQueryRefId();
     const targetDatasource = target.datasource;
     const targetDatasourceRecord = asRecord(targetDatasource);
     const targetDatasourceIsEmpty = targetDatasource === undefined
@@ -1008,11 +1011,13 @@ export function classicDashboardToV2Spec(
   const addPanel = (panel: JsonRecord, yOverride?: number): JsonRecord => {
     let id = integerValue(panel.id, nextPanelId);
     if (id < 0 || usedIds.has(id)) {
-      while (usedIds.has(nextPanelId)) nextPanelId += 1;
+      while (usedIds.has(nextPanelId)) {
+        nextPanelId = nextPanelId === Number.MAX_SAFE_INTEGER ? 1 : nextPanelId + 1;
+      }
       id = nextPanelId;
     }
     usedIds.add(id);
-    nextPanelId = Math.max(nextPanelId, id + 1);
+    nextPanelId = id === Number.MAX_SAFE_INTEGER ? 1 : Math.max(nextPanelId, id + 1);
     const name = `panel-${id}`;
     elements[name] = panelElement(panel, id, dataSources);
     const position = gridPosition(panel);

@@ -583,3 +583,19 @@ test("keeps the datasource of ad hoc filters across conversion", () => {
   const [restored] = asRecord(classic.templating).list as JsonRecord[];
   assert.deepEqual(asRecord(restored).datasource, datasource);
 });
+
+test("panel IDs wrap safely and skip occupied IDs", () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const result = classicDashboardToV2Spec({ title: "IDs", panels: [{ id: 1 }, { id: max }, {}, {}] });
+  assert.deepEqual(Object.keys(asRecord(result.elements)), ["panel-1", `panel-${max}`, "panel-2", "panel-3"]);
+});
+
+test("generated query IDs skip later explicit IDs across the alphabet boundary", () => {
+  const targets = [...Array.from({ length: 27 }, () => ({})), { refId: "AA" }];
+  const result = classicDashboardToV2Spec({ title: "Queries", panels: [{ targets }] });
+  const panel = asRecord(asRecord(result.elements)["panel-1"]);
+  const data = asRecord(asRecord(panel.spec).data);
+  const queries = asRecord(data.spec).queries;
+  assert.ok(Array.isArray(queries));
+  assert.deepEqual(queries.slice(-3).map((query) => query.spec.refId), ["Z", "AB", "AA"]);
+});
