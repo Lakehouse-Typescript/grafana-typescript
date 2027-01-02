@@ -841,7 +841,11 @@ function legacyRowPlacement(top: number, rowHeight: number) {
       let x = 0;
       let y = Number.POSITIVE_INFINITY;
       for (let column = 0; column <= gridColumns - width; column += 1) {
-        const bottom = Math.max(...columnBottoms.slice(column, column + width));
+        let bottom = columnBottoms[column]!;
+        // A tie keeps the leftmost placement, so stop once this window cannot win.
+        for (let i = column + 1; i < column + width && bottom < y; i += 1) {
+          bottom = Math.max(bottom, columnBottoms[i]!);
+        }
         if (bottom < y) {
           x = column;
           y = bottom;
@@ -893,7 +897,7 @@ function legacyRowPanels(dashboard: JsonRecord): JsonRecord[] {
       });
     }
     if (!collapsed) {
-      result.push(...panels);
+      for (const panel of panels) result.push(panel);
       y = placement.bottom();
     }
   }
@@ -1336,7 +1340,7 @@ function layoutToLegacyPanels(layoutValue: unknown, elements: JsonRecord, yOffse
       const repeat = asRecord(rowSpec.repeat);
       if (hiddenHeader) {
         const content = layoutToLegacyPanels(rowSpec.layout, elements, nextOffset);
-        panels.push(...content.panels);
+        for (const panel of content.panels) panels.push(panel);
         nextOffset += content.height;
         continue;
       }
@@ -1356,7 +1360,8 @@ function layoutToLegacyPanels(layoutValue: unknown, elements: JsonRecord, yOffse
         panels.push(rowPanel);
         nextOffset += 1;
       } else {
-        panels.push(rowPanel, ...rowLayout.panels);
+        panels.push(rowPanel);
+        for (const panel of rowLayout.panels) panels.push(panel);
         nextOffset += 1 + rowLayout.height;
       }
     }
@@ -1380,7 +1385,7 @@ function layoutToLegacyPanels(layoutValue: unknown, elements: JsonRecord, yOffse
           ? { repeat: stringValue(asRecord(tabSpec.repeat)?.value) }
           : {}),
       });
-      panels.push(...tabLayout.panels);
+      for (const panel of tabLayout.panels) panels.push(panel);
       nextOffset += 1 + tabLayout.height;
     }
     return { panels, height: nextOffset - yOffset };
