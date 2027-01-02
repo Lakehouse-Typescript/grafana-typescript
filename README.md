@@ -1,4 +1,4 @@
-# Grafana TypeScript
+# Grafana TypeScript - Manage dashboards and alerts through a Node.js API
 
 Run a Grafana-compatible API server in Node.js to create dashboards, manage alerts and stream live data. SQLite keeps your dashboards and settings between restarts.
 
